@@ -1,0 +1,96 @@
+*dexrs.txt*              Navigate a dex-rs export
+
+Install and usage                                            *dexrs*
+
+Requires Neovim 0.13 and either Go 1.27 or a prebuilt dexrs-nav. The helper
+builds asynchronously on first use if bin/dexrs-nav is missing. Configure
+with >lua
+    require('dexrs').setup({})
+<
+or a lazy.nvim spec: >lua
+    { dir = '/opt/github/dexrs.nvim', main = 'dexrs', opts = {} },
+<
+Open a .java (or .kt) file with a sidecar map. Its nearest ancestor with
+report.json is the export root. Mapped buffers are read-only by default.
+If you ran `dexrs export` outside Neovim, use `:Dexrs input` to associate
+its original APK or DEX. Without it, only map-only navigation is available.
+
+Commands                                                    *dexrs-commands*
+
+Command: :Dexrs {subcommand} [arguments]. Escape spaces in paths with \ .
+Keys below are buffer-local. <leader>d is the configurable prefix.
+
+    definition          <leader>dd, gd   Jump to declaration (CTRL-O back).
+    references [ui]     <leader>dr, gr   Find callers, field and type uses.
+    references-supers [ui]
+                        <leader>dR       Include calls via super declarations.
+    implementations [ui]
+                        <leader>dI       Overrides and subtypes.
+    info                <leader>di, K    Descriptor, fallback and deobf info.
+    smali               <leader>ds       Toggle source and class disassembly.
+    classes [filter]    <leader>dc       Pick a class.
+    methods [filter]    <leader>dm       Pick a method.
+    fields [filter]     <leader>df       Pick a field.
+    where               <leader>dw       Echo unit and enclosing member.
+    export [in [out]]   <leader>de       Export an APK or DEX.
+    input [path]                         Set the original APK or DEX.
+    reindex             <leader>dx       Force a cache rebuild.
+    status                               Show index and artifact status.
+
+`:Dexrs` alone opens this section. `[ui]` is `picker`, `quickfix` or `trouble`.
+Snack's picker is optional. References fall back to quickfix without it;
+declaration pickers fall back to |vim.ui.select()|. Big lists prompt for a
+substring filter in the select fallback. `filter` matches names/descriptors.
+Use `require('dexrs').statusline` as a Lua statusline component.
+
+Export                                                        *dexrs-export*
+
+`:Dexrs export` prompts for missing paths. Choose an empty or new directory.
+With both paths supplied you can also pass `--plugins ID,ID` and repeat `-P`
+for plugin options. For example: >vim
+    Dexrs export app.apk out --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
+<
+By default it runs one export at a time with `nice -n 19` and `--threads 3`.
+It shows elapsed time during export, then indexes and opens the class picker.
+
+Options                                                       *dexrs-options*
+
+Pass these to setup() or in the lazy.nvim spec's `opts`:
+
+    dexrs            '/opt/github/dex-rs/target-user/release/dexrs'
+    nav              nil (auto-build and use bin/dexrs-nav)
+    readonly         true (also sets nomodifiable)
+    prefix           '<leader>d' (false disables prefix maps)
+    keys             per-action suffixes, defaults above; false disables
+                     a key. Use underscores in references_supers.
+    lsp_keys         { definition = 'gd', references = 'gr', info = 'K' }
+                     (false disables all LSP-style maps)
+    references_ui    'picker' ('quickfix' or 'trouble' also accepted)
+    picker           nil (prefer Snacks); use 'select' to force vim.ui.select
+    select_limit     1000 (maximum matches offered in vim.ui.select)
+    progress         true (show progress messages)
+    export.threads   3 (0 = dexrs CLI default)
+    export.nice      true (run under nice -n 19)
+    export.plugins   {} (list of plugin IDs)
+    export.options   {} (map of 'plugin.option' to value)
+    export.args      {} (extra dexrs export argv entries)
+    export.open      'classes' ('dir' edits the export directory, 'none' does
+                     not open anything)
+
+Cache and accuracy                                            *dexrs-cache*
+
+The helper starts per export and caches the index under .dexrs-nvim/ beside
+report.json. It checks report size, mtime and hash plus the input path, size
+and mtime. Reindex after changing a map without changing the report. Remove
+.dexrs-nvim/ when not in use to clear the cache and the input association.
+
+Definitions use map IDs or the DEX operand for expression provenance. Name
+fallback is labeled and runs only outside mapped spans. Results describe
+static declarations, not runtime dispatch. A matching reference site reports
+its half-open source-map expression range, not an identifier range. Missing
+provenance may lead to an [approx] location. Signature uses point to the
+declaration. Framework sources, reflection, and folded code are not fully
+covered. Smali is a read-only view; missing source spans may land at an
+adjacent expression or declaration. See README.md for more details.
+
+vim:tw=78:ts=8:noet:ft=help:norl:

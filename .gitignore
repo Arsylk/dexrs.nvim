@@ -1,0 +1,5 @@
+.scratch/
+bin/
+.dexrs-nvim/
+.remember/
+/doc/tags
