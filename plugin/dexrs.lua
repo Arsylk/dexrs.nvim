@@ -13,3 +13,5 @@ end, {
 })
 -- Support direct runtimepath installs without overriding a plugin manager's options.
 if not vim.g.dexrs_configured then require("dexrs").setup() end
+-- Opening a .dex or .apk offers to decompile it (config open_binary).
+require("dexrs.open").register()

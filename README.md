@@ -43,11 +43,17 @@ Maps are buffer-local. Subcommands, file arguments and reference views complete 
 
 Snacks streams the cached class/member lists. With `vim.ui.select`, the plugin asks for a narrower substring above `select_limit` (default 1000). The optional command filter matches the printed name or descriptor before either picker opens.
 
+### Open a .dex or .apk directly
+
+`nvim app.apk`, `:e classes.dex`, or opening one from a file picker asks whether to decompile it. Choosing **Decompile with dex-rs** exports it into `app.apk.dexrs/` beside the file, indexes it, and opens the class picker. The buffer shows the export's path and state. Opening the file again reuses that export while it is newer than the file. If the file has changed since, you choose between re-exporting (the old export is deleted, only if dex-rs wrote it) and opening the old one. **Open normally** leaves the file to Neovim: the zip listing for an APK if the zip plugin is enabled, else the bytes. `open_binary = "export"` skips the question, and `"off"` disables the handler. `open_suffix` changes `.dexrs`. With lazy-loading, register the handler in the spec's `init` (see below), because the plugin is not loaded yet when the file opens.
+
 ### Export with plugins
 
 ```vim
 :Dexrs export /path/to/app.apk /path/to/new-dir --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
 ```
+
+By default every export enables every plugin the CLI was built with (`export.plugins = "all"`, read from `dexrs plugins`). When string-decrypt is on and no `string-decrypt.min-sdk` option is set, an APK's `minSdkVersion` comes from `aapt2 dump badging` (`export.min_sdk = "auto"`); a DEX has no manifest, so it uses `export.min_sdk_fallback`, or the plugin's own default when that is nil. `--plugins` and `-P` on the command line override these.
 
 Use a new or empty output directory. The command allows only one export at a time per Neovim instance, passes `--threads` when `export.threads` is set, and opens the class picker when indexing finishes. Export progress shows elapsed time because this `dexrs export` does not emit intermediate counts. Indexing reports map counts.
 
@@ -61,12 +67,26 @@ Example options for the lazy spec's `opts` or `require("dexrs").setup(...)`:
   lsp_keys = false, -- leave gd/gr/K alone
   references_ui = "trouble", -- picker, quickfix, or trouble
   -- picker = "select", -- force vim.ui.select for declaration pickers
+  open_binary = "ask", -- opening a .dex/.apk: "ask", "export" or "off"
   export = {
-    plugins = { "string-decrypt", "smart-naming" },
-    options = { ["string-decrypt.min-sdk"] = 21 },
+    plugins = "all", -- or a list such as { "string-decrypt" }; {} for none
+    options = { ["string-decrypt.comments"] = false },
+    min_sdk = "auto", -- APK minSdkVersion via aapt2; a number; or false
     open = "classes", -- alternatives: dir, none
   },
 }
+```
+
+For a lazy-loaded spec, add the open handler in `init`:
+
+```lua
+init = function()
+  vim.api.nvim_create_autocmd("BufReadCmd", {
+    group = vim.api.nvim_create_augroup("dexrs_open", { clear = true }),
+    pattern = { "*.dex", "*.apk" },
+    callback = function(ev) require("dexrs.open").handle(ev) end,
+  })
+end,
 ```
 
 See `:help dexrs` for all options.

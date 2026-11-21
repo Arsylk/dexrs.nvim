@@ -125,6 +125,35 @@ local function suite()
       vim.fn.delete(dir, "rf")
       assert(ok, err)
       print("ok: export command")
+      -- Opening a .dex: the prompt's first choice exports it beside the file, with every plugin.
+      local tmp = assert(vim.uv.fs_mkdtemp(root .. "/.scratch/lua open-XXXXXX"))
+      local select = vim.ui.select
+      ok, err = xpcall(function()
+        local file = tmp .. "/app.dex"
+        vim.uv.fs_copyfile(fx .. "/indy.dex", file)
+        local prompted
+        vim.ui.select = function(items, opts, cb) prompted = opts.prompt; cb(items[1], 1) end
+        vim.cmd.edit(vim.fn.fnameescape(file))
+        wait("open prompt", function() return prompted end)
+        wait("export beside the file", function() return vim.uv.fs_stat(file .. ".dexrs/.dexrs-nvim/meta.json") end)
+        local report = table.concat(vim.fn.readfile(file .. ".dexrs/report.json"), "\n")
+        assert(report:find("string-decrypt", 1, true), "string-decrypt not enabled")
+        eq("nofile", vim.bo.buftype)
+        -- Reopening reuses the export without asking again for a re-export.
+        vim.cmd("bwipe!")
+        vim.cmd.edit(vim.fn.fnameescape(file))
+        wait("reuse", function() return (vim.api.nvim_buf_get_lines(0, 3, 4, false)[1] or ""):find("reusing", 1, true) end)
+        -- "Open normally" shows the bytes.
+        vim.cmd("bwipe!")
+        vim.ui.select = function(items, _, cb) cb(items[2], 2) end
+        vim.cmd.edit(vim.fn.fnameescape(file))
+        wait("plain open", function() return vim.bo.binary and (vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] or ""):sub(1, 3) == "dex" end)
+        vim.cmd("bwipe!")
+      end, debug.traceback)
+      vim.ui.select = select
+      vim.fn.delete(tmp, "rf")
+      assert(ok, err)
+      print("ok: opening a .dex")
     end
   else
     print("skip: smali/export (dexrs not executable)")
