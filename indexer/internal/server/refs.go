@@ -235,41 +235,13 @@ func (s *Server) references(req *Request) (any, error) {
 // that type, methods taking or returning it, classes extending or implementing it. EXACT
 // by descriptor; the location is the declaration.
 func (s *Server) signatureUses(ty uint32) []Loc {
-	p, x := s.x.Prog, s.x
 	var out []Loc
-	add := func(k uint8, id uint32, what string) {
-		for _, d := range x.Decls(k, id) {
+	for _, u := range s.x.Prog.TypeUses(ty) {
+		k := map[byte]uint8{'c': srcmap.KClass, 'm': srcmap.KMethod, 'f': srcmap.KField}[u.Kind]
+		for _, d := range s.x.Decls(k, u.ID) {
 			l := s.declLoc(d)
-			l.Kind, l.Note = "signature", what
+			l.Kind, l.Note = "signature", u.What
 			out = append(out, l)
-		}
-	}
-	for c := range p.ClassType {
-		if p.ClassSuper[c] == ty {
-			add(srcmap.KClass, uint32(c), "extends")
-		}
-		for _, i := range p.Interfaces(uint32(c)) {
-			if i == ty {
-				add(srcmap.KClass, uint32(c), "implements")
-			}
-		}
-		for _, m := range p.Methods(uint32(c)) {
-			r, ps := p.ProtoTypes(p.MethodProto[m])
-			if s.elementType(r) == ty {
-				add(srcmap.KMethod, m, "returns it")
-				continue
-			}
-			for _, pt := range ps {
-				if s.elementType(pt) == ty {
-					add(srcmap.KMethod, m, "parameter")
-					break
-				}
-			}
-		}
-		for _, f := range p.Fields(uint32(c)) {
-			if s.elementType(p.FieldType[f]) == ty {
-				add(srcmap.KField, f, "field type")
-			}
 		}
 	}
 	return out
@@ -316,14 +288,11 @@ func (s *Server) implementations(req *Request) (any, error) {
 				}
 			}
 		case srcmap.KClass:
-			ty := p.ClassType[t.ID]
-			for c := range p.ClassType {
-				if uint32(c) != t.ID && p.IsSubtype(p.ClassType[c], ty) {
-					for _, d := range s.x.Decls(srcmap.KClass, uint32(c)) {
-						l := s.declLoc(d)
-						l.Kind = "subtype"
-						items = append(items, l)
-					}
+			for _, c := range p.Subtypes(p.ClassType[t.ID]) {
+				for _, d := range s.x.Decls(srcmap.KClass, c) {
+					l := s.declLoc(d)
+					l.Kind = "subtype"
+					items = append(items, l)
 				}
 			}
 		}

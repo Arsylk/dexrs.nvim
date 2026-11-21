@@ -1,10 +1,28 @@
 local util = require("dexrs.util")
 local M = {}
 
+local exports = {} ---@type table<string, boolean>
+
+--- Whether dir holds a report.json that dex-rs wrote (its "tool" is "dex-rs ...").
+local function is_export(dir)
+  local known = exports[dir]
+  if known ~= nil then return known end
+  local ok = false
+  local fd = vim.uv.fs_open(vim.fs.joinpath(dir, "report.json"), "r", 420)
+  if fd then
+    local head = vim.uv.fs_read(fd, 512, 0) or ""
+    vim.uv.fs_close(fd)
+    ok = head:find('"tool"%s*:%s*"dex%-rs') ~= nil
+  end
+  -- Only remember positive answers, so an export written later is found.
+  if ok then exports[dir] = true end
+  return ok
+end
+
 function M.root(path)
   local dir = vim.fs.dirname(util.absolute(path))
   while dir do
-    if vim.uv.fs_stat(vim.fs.joinpath(dir, "report.json")) then
+    if is_export(dir) then
       return dir
     end
     local parent = vim.fs.dirname(dir)
@@ -52,8 +70,16 @@ function M.current(ctx)
     and vim.deep_equal(vim.api.nvim_win_get_cursor(ctx.win), ctx.pos)
 end
 
-function M.jump(loc, buf)
+--- Jumps to loc (or to line loc.lnum of buf). With tag, the jump is also pushed on the tag
+--- stack, so CTRL-T returns like after a tag jump.
+function M.jump(loc, buf, tag)
   if not buf and (not loc.file or not loc.lnum or loc.lnum < 1) then return end
+  if tag and tag ~= "" then
+    local win = vim.api.nvim_get_current_win()
+    local from = vim.fn.getpos(".")
+    from[1] = vim.api.nvim_get_current_buf()
+    vim.fn.settagstack(win, { items = { { tagname = tag, from = from } } }, "t")
+  end
   -- A normal jump so CTRL-O returns to the caller, including across buffers.
   vim.cmd.normal({ args = { "m'" }, bang = true })
   if buf then

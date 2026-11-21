@@ -209,12 +209,14 @@ func TestLambdas(t *testing.T) {
 func TestNameFallback(t *testing.T) {
 	s := open(t, "multidex", "multidex.apk")
 	rel := "fixtures/shapes/ShapeUser.java"
-	// Inside the method span, the local type has no specific operand. Do not guess.
+	// A local's type in a for-each: the method span covers it, but no instruction or
+	// descriptor names it. The guess is by printed name and says so.
 	r := cursor(t, s, "definition", rel, "Shape shape", 1, 0, "Shape")
-	if r.Target.Kind != "none" || len(r.Locations) != 0 {
-		t.Fatalf("guessed inside a mapped span: %+v", r)
+	if r.Target.Exact || !strings.HasPrefix(r.Target.How, "heuristic") {
+		t.Fatalf("want a heuristic target, got %+v", r.Target)
 	}
-	// The package header has no containing span. Supply a known name to exercise ranking.
+	wantLoc(t, r.Locations, "fixtures/shapes/Shape.java", 3, "interface Shape")
+	// The package header has no containing span at all.
 	r = cursor(t, s, "definition", rel, "package", 1, 0, "Shape")
 	if r.Target.Exact || !strings.HasPrefix(r.Target.How, "heuristic") {
 		t.Fatalf("want a heuristic target, got %+v", r.Target)

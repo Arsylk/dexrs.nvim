@@ -19,11 +19,11 @@ go build -o ../bin/dexrs-nav ./cmd/dexrs-nav
 
 ## Open an export
 
-Open any `.java` file with a `.java.map` beside it. The plugin walks up to `report.json` and makes the buffer read-only. For an export made outside Neovim, run `:Dexrs input /path/to/app.apk` once. Use the **original** APK or DEX, not a different build of the same app. Without it, the plugin can list and jump to printed declarations, but it cannot read instruction operands, find bytecode references, or show smali. You can also `:cd` to the export to use the pickers without opening a source file first.
+Open any `.java` file with a `.java.map` beside it. The plugin walks up to the `report.json` dex-rs wrote and makes the buffer read-only. For an export made outside Neovim, run `:Dexrs input /path/to/app.apk` once. Use the **original** APK or DEX, not a different build of the same app. Without it, the plugin can list and jump to printed declarations, but it cannot read instruction operands, find bytecode references, or show smali. You can also `:cd` to the export to use the pickers without opening a source file first.
 
 | `:Dexrs` subcommand | Default keys | Action |
 |---|---|---|
-| `definition` | `<leader>dd`, `gd` | Jump to the declaration. `CTRL-O` goes back. |
+| `definition` | `<leader>dd`, `gd` | Jump to the declaration. `CTRL-T` (tag stack) or `CTRL-O` goes back. |
 | `references [picker\|quickfix\|trouble]` | `<leader>dr`, `gr` | Find static references. Defaults to Snacks, or quickfix without Snacks. |
 | `references-supers [picker\|quickfix\|trouble]` | `<leader>dR` | Include calls through overridden declarations that may dispatch here. |
 | `implementations [picker\|quickfix\|trouble]` | `<leader>dI` | Find overriding methods or subtypes. |
@@ -49,7 +49,7 @@ Snacks streams the cached class/member lists. With `vim.ui.select`, the plugin a
 :Dexrs export /path/to/app.apk /path/to/new-dir --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
 ```
 
-Use a new or empty output directory. By default the command runs `nice -n 19` with `--threads 3`, allows only one export at a time per Neovim instance, and opens the class picker when indexing finishes. Export progress shows elapsed time because this `dexrs export` does not emit intermediate counts. Indexing reports map counts.
+Use a new or empty output directory. The command allows only one export at a time per Neovim instance, passes `--threads` when `export.threads` is set, and opens the class picker when indexing finishes. Export progress shows elapsed time because this `dexrs export` does not emit intermediate counts. Indexing reports map counts.
 
 Example options for the lazy spec's `opts` or `require("dexrs").setup(...)`:
 
@@ -73,7 +73,7 @@ See `:help dexrs` for all options.
 
 ## Exactness and limits
 
-- Declaration IDs and expression provenance come from the maps, not grep. The Go helper mirrors dex-rs's DEX loading and ID interning order. It converts half-open UTF-16 map offsets to Neovim byte columns. At an expression it decodes the DEX operand at `(MethodId, CodeUnit)` and resolves the static declaration in the loaded class hierarchy. It does not predict runtime dispatch. Printed names help distinguish a class qualifier from a member and identify some signature types. Name-based search is labeled heuristic and runs only when no span covers the cursor.
+- Declaration IDs and expression provenance come from the maps, not grep. The Go helper mirrors dex-rs's DEX loading and ID interning order. It converts half-open UTF-16 map offsets to Neovim byte columns. At an expression it decodes the DEX operand at `(MethodId, CodeUnit)` and resolves the static declaration in the loaded class hierarchy. It does not predict runtime dispatch. Printed names help distinguish a class qualifier from a member and identify some signature types. Name-based search runs only when the map data does not identify the name: no span covers the cursor, the expression's instruction references nothing (a local's type, for example), or the name is not one of the declaration's descriptor types. It is always labelled heuristic, says why, and prefers the file's imports, then members of the enclosing classes, then the same package.
 - A reference with matching provenance points to the mapped expression range, not necessarily the identifier token. Some bytecode sites have no expression range because the printer folds, hides or falls back on a method. Those may point to a nearby expression, the constructor call, or the declaration instead, marked `[approx]`. Signature hits point to the declaration. Reflection, inlined constants, framework sources and some type uses such as imports and generic arguments are not fully indexed. Ambiguous interface lookup and hidden or synthesized member attribution are not equivalent to exact source identifier resolution.
 - Smali maps decoded instruction ordinals to lines in the text from `dexrs disasm --class`. The plugin checks instruction counts and reports mismatches or missing source spans. The return jump may land at a nearby expression or a declaration. The report gives exact per-method fallback tiers when it lists them; it does not distinguish tier 1 from tier 2 for every method.
 - `.kt` and `.kt.map` use the same indexing path. End-to-end navigation against the upcoming Kotlin exporter has not been tested. Generated sources and their maps must stay paired; a normal edit invalidates their positions.
@@ -82,7 +82,7 @@ The most useful dex-rs addition would be a versioned export xref file with the i
 
 ## Cache and tests
 
-`<export>/.dexrs-nvim/` holds the input path, index metadata and Go index, streamed picker lists, and scratch smali for the current session. The helper checks the report's size, mtime and SHA-256 and the input's path, size and mtime. The plugin restarts the helper when it sees a report or input change. Use `:Dexrs reindex` if you replace maps or sources without updating the report. You can remove the cache while no session is using it, then reattach the input. Use files and caches you trust.
+`<export>/.dexrs-nvim/` holds the input path, index metadata and Go index, streamed picker lists, and the smali of classes you opened (`smali/<key>/`, keyed by what the index was built from, so it is reused across sessions and replaced when the report or input changes). The helper checks the report's size, mtime and SHA-256 and the input's path, size and mtime. The plugin restarts the helper when it sees a report or input change. Use `:Dexrs reindex` if you replace maps or sources without updating the report. You can remove the cache while no session is using it, then reattach the input. Use files and caches you trust.
 
 On hink (2,651 source units), the forced rebuild took about **0.32 s** and produced **10.60 MB** of cache, including a **5.54 MB** binary index. All 291,459 mapped expression code units matched instruction starts. This is a hink measurement, not a benchmark on the 112k-class export.
 

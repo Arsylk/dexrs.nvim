@@ -55,3 +55,13 @@ Resume notes for an interrupted build. Brief: Neovim navigator for `dexrs export
 - Headless select/snacks tests pass, export command included
 - Large scratch exports removed; fixture inputs retained
 - Committed as initial navigator
+
+## Review pass (2026-11-21)
+- [x] removed `nice -n 19` everywhere (export, config, docs, Go test); export.threads defaults
+      to 0 (dexrs CLI default)
+- [x] name fallback restored per design: also where the map identifies nothing (labelled)
+- [x] definition jumps push the tag stack (CTRL-T)
+- [x] smali cache persistent: .dexrs-nvim/smali/<key>/ keyed by report SHA + input stamp
+- [x] export root requires report.json with "tool": "dex-rs ..."
+- [x] Subtypes / TypeUses indexes replace per-request whole-program scans
+      (implementations, overrides, class signature uses); checked against the scans in tests

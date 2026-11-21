@@ -30,8 +30,9 @@ local function definition(ctx)
     heuristic(r)
     local locs = r.locations
     if r.note and r.note ~= "" then warn(r.note) end
-    if #locs == 1 then context.jump(locs[1]) end
-    if #locs > 1 then picker.locations(locs, "Dexrs definitions") end
+    local tag = ctx.request.word ~= "" and ctx.request.word or (r.target and r.target.name) or "dexrs"
+    if #locs == 1 then context.jump(locs[1], nil, tag) end
+    if #locs > 1 then picker.locations(locs, "Dexrs definitions", nil, tag) end
   end)
 end
 

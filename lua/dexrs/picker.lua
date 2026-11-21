@@ -11,12 +11,12 @@ local function snacks()
   end
 end
 
-local function pick(picker, opts)
+local function pick(picker, opts, tag)
   opts.format = "text"
   opts.layout = opts.layout or { preset = "ivy" }
   opts.confirm = function(p, item)
     p:close()
-    if item then context.jump(item.dexrs_loc) end
+    if item then context.jump(item.dexrs_loc, nil, tag) end
   end
   return picker.pick(opts)
 end
@@ -90,7 +90,7 @@ local function location_text(loc)
   return flag .. kind .. (loc.text or "") .. (loc.note and "  (" .. loc.note .. ")" or "")
 end
 
-function M.locations(locs, title, ui)
+function M.locations(locs, title, ui, tag)
   local items = {}
   for _, loc in ipairs(locs) do
     if loc.lnum > 0 then
@@ -104,11 +104,11 @@ function M.locations(locs, title, ui)
   if #items == 0 then return util.notify("No locations: " .. title) end
   local picker = (not ui or ui == "picker") and snacks()
   if picker then
-    return pick(picker, { title = title, items = items, layout = { preset = "telescope" } })
+    return pick(picker, { title = title, items = items, layout = { preset = "telescope" } }, tag)
   end
   if not ui then
     return vim.ui.select(items, { prompt = title, format_item = function(item) return item.text end }, function(item)
-      if item then context.jump(item.dexrs_loc) end
+      if item then context.jump(item.dexrs_loc, nil, tag) end
     end)
   end
   local qf = {}

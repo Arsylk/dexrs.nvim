@@ -101,14 +101,7 @@ func (s *Server) position(req *Request) (uint32, *srcmap.Text, uint32, error) {
 }
 
 // elementType strips array dimensions from a descriptor's TypeId.
-func (s *Server) elementType(t uint32) uint32 {
-	p := s.x.Prog
-	d := p.TypeDescriptor(t)
-	if !strings.HasPrefix(d, "[") {
-		return t
-	}
-	return p.TypeByDescriptor(strings.TrimLeft(d, "["))
-}
+func (s *Server) elementType(t uint32) uint32 { return s.x.Prog.ElementType(t) }
 
 // simpleName returns the simple name of a class descriptor (after the last / and $).
 func simpleName(desc string) string {
@@ -268,7 +261,7 @@ func (s *Server) symAt(f uint32, t *srcmap.Text, off uint32, word string) (sym, 
 	inner := m.Spans[enc[len(enc)-1]]
 	if inner.Kind == srcmap.KExpr {
 		if p == nil {
-			return sym{ID: none, How: "mapped expression: associate the original artifact with :Dexrs input"}, nil
+			return s.byName(f, t, off, word, "the export's input artifact is unknown (:Dexrs input), so the expression's instruction cannot be read"), nil
 		}
 		// innermost first: the first expression whose instruction references something
 		var firstOp string
@@ -292,7 +285,7 @@ func (s *Server) symAt(f uint32, t *srcmap.Text, off uint32, word string) (sym, 
 			r.SiteMethod, r.SiteCU, r.Op = sp.ID, sp.CU, dex.OpName(p.SiteOp[i], 0)
 			return r, nil
 		}
-		return sym{ID: none, How: fmt.Sprintf("the mapped expression's instruction (%s) names no resolvable class or member", firstOp)}, nil
+		return s.byName(f, t, off, word, fmt.Sprintf("the mapped expression's instruction (%s) names no class or member", firstOp)), nil
 	}
 	// A declaration.
 	d := s.declOfSpan(f, inner)
@@ -332,7 +325,7 @@ func (s *Server) symAt(f uint32, t *srcmap.Text, off uint32, word string) (sym, 
 			}
 		}
 	}
-	return sym{ID: none, How: "the cursor is in a mapped declaration but no operand identifies this name"}, nil
+	return s.byName(f, t, off, word, "the cursor is in a mapped declaration, but its descriptor gives no type of this name"), nil
 }
 
 func (s *Server) opAt(m, cu uint32) string {

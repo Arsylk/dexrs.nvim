@@ -20,7 +20,7 @@ Commands                                                    *dexrs-commands*
 Command: :Dexrs {subcommand} [arguments]. Escape spaces in paths with \ .
 Keys below are buffer-local. <leader>d is the configurable prefix.
 
-    definition          <leader>dd, gd   Jump to declaration (CTRL-O back).
+    definition          <leader>dd, gd   Jump to declaration (CTRL-T or CTRL-O back).
     references [ui]     <leader>dr, gr   Find callers, field and type uses.
     references-supers [ui]
                         <leader>dR       Include calls via super declarations.
@@ -50,7 +50,7 @@ With both paths supplied you can also pass `--plugins ID,ID` and repeat `-P`
 for plugin options. For example: >vim
     Dexrs export app.apk out --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
 <
-By default it runs one export at a time with `nice -n 19` and `--threads 3`.
+It runs one export at a time; `export.threads` sets `--threads`.
 It shows elapsed time during export, then indexes and opens the class picker.
 
 Options                                                       *dexrs-options*
@@ -69,8 +69,7 @@ Pass these to setup() or in the lazy.nvim spec's `opts`:
     picker           nil (prefer Snacks); use 'select' to force vim.ui.select
     select_limit     1000 (maximum matches offered in vim.ui.select)
     progress         true (show progress messages)
-    export.threads   3 (0 = dexrs CLI default)
-    export.nice      true (run under nice -n 19)
+    export.threads   0 (0 = dexrs CLI default, one per core)
     export.plugins   {} (list of plugin IDs)
     export.options   {} (map of 'plugin.option' to value)
     export.args      {} (extra dexrs export argv entries)
@@ -81,11 +80,15 @@ Cache and accuracy                                            *dexrs-cache*
 
 The helper starts per export and caches the index under .dexrs-nvim/ beside
 report.json. It checks report size, mtime and hash plus the input path, size
-and mtime. Reindex after changing a map without changing the report. Remove
-.dexrs-nvim/ when not in use to clear the cache and the input association.
+and mtime. Reindex after changing a map without changing the report. Opened
+smali is cached in .dexrs-nvim/smali/<key>/ and reused across sessions until
+the report or input changes. Remove .dexrs-nvim/ when not in use to clear the
+cache and the input association.
 
-Definitions use map IDs or the DEX operand for expression provenance. Name
-fallback is labeled and runs only outside mapped spans. Results describe
+Definitions use map IDs or the DEX operand for expression provenance. The
+name fallback runs only where the map data does not identify the name (no
+span, an instruction that references nothing, or a name the declaration's
+descriptor does not give); it is labelled heuristic and says why. Results describe
 static declarations, not runtime dispatch. A matching reference site reports
 its half-open source-map expression range, not an identifier range. Missing
 provenance may lead to an [approx] location. Signature uses point to the

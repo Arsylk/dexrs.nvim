@@ -16,7 +16,6 @@ local function run(input, output, args)
   end
   local opts = config.options.export
   local argv = { config.options.dexrs, "export", "-o", output }
-  if opts.nice then argv = vim.list_extend({ "nice", "-n", "19" }, argv) end
   if opts.threads > 0 then vim.list_extend(argv, { "--threads", tostring(opts.threads) }) end
   local plugins, settings = vim.deepcopy(opts.plugins), vim.deepcopy(opts.options)
   local i = 1

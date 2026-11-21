@@ -33,8 +33,7 @@ M.defaults = {
   picker = nil,
   select_limit = 1000, -- ask for a filter before listing more entries in vim.ui.select
   export = {
-    threads = 3, -- 0 = dex-rs default (one per core)
-    nice = true, -- run the export under `nice -n 19`
+    threads = 0, -- worker threads; 0 = the dexrs CLI default (one per core)
     plugins = {}, -- e.g. { "string-decrypt", "smart-naming" }
     options = {}, -- e.g. { ["string-decrypt.min-sdk"] = 21 }
     args = {}, -- extra arguments

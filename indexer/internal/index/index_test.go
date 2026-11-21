@@ -182,7 +182,7 @@ func TestSmaliItemsMatchCode(t *testing.T) {
 			t.Fatal(err)
 		}
 		dir := filepath.Join(scratch(t), filepath.Base(ex[0]))
-		if out, err := exec.Command("nice", "-n", "19", bin, "disasm", "-o", dir, ex[1]).CombinedOutput(); err != nil {
+		if out, err := exec.Command(bin, "disasm", "-o", dir, ex[1]).CombinedOutput(); err != nil {
 			t.Fatalf("disasm: %v %s", err, out)
 		}
 		methods, bad := 0, 0
@@ -239,5 +239,64 @@ func TestStaleness(t *testing.T) {
 	}
 	if _, built, err := Open(e, "", false, nil); err != nil || built {
 		t.Fatalf("reopen with the recorded input rebuilt (%v, %v)", built, err)
+	}
+}
+
+// The subtype and type-use indexes agree with the whole-program scans they replace.
+func TestHierarchyIndexes(t *testing.T) {
+	for _, ex := range allExports() {
+		x, _, err := Open(ex[0], ex[1], false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := x.Prog
+		for c := range p.ClassType {
+			ty := p.ClassType[c]
+			want := map[uint32]bool{}
+			for oc := range p.ClassType {
+				if oc != c && p.IsSubtype(p.ClassType[oc], ty) {
+					want[uint32(oc)] = true
+				}
+			}
+			got := p.Subtypes(ty)
+			if len(got) != len(want) {
+				t.Fatalf("%s: %d subtypes, scan %d", p.ClassDescriptor(uint32(c)), len(got), len(want))
+			}
+			for _, g := range got {
+				if !want[g] {
+					t.Fatalf("%s: %s is not a subtype", p.ClassDescriptor(uint32(c)), p.ClassDescriptor(g))
+				}
+			}
+			uses := 0
+			for oc := range p.ClassType {
+				if p.ElementType(p.ClassSuper[oc]) == ty {
+					uses++
+				}
+				for _, i := range p.Interfaces(uint32(oc)) {
+					if i == ty {
+						uses++
+					}
+				}
+				for _, m := range p.Methods(uint32(oc)) {
+					r, ps := p.ProtoTypes(p.MethodProto[m])
+					named := p.ElementType(r) == ty
+					for _, pt := range ps {
+						named = named || p.ElementType(pt) == ty
+					}
+					if named {
+						uses++
+					}
+				}
+				for _, f := range p.Fields(uint32(oc)) {
+					if p.ElementType(p.FieldType[f]) == ty {
+						uses++
+					}
+				}
+			}
+			if n := len(p.TypeUses(ty)); n != uses {
+				t.Fatalf("%s: %d type uses, scan %d", p.ClassDescriptor(uint32(c)), n, uses)
+			}
+		}
+		t.Logf("%s: %d classes agree", filepath.Base(ex[0]), len(p.ClassType))
 	}
 }
