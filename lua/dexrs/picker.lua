@@ -13,6 +13,7 @@ end
 
 local function pick(picker, opts)
   opts.format = "text"
+  opts.layout = opts.layout or { preset = "ivy" }
   opts.confirm = function(p, item)
     p:close()
     if item then context.jump(item.dexrs_loc) end
@@ -103,7 +104,7 @@ function M.locations(locs, title, ui)
   if #items == 0 then return util.notify("No locations: " .. title) end
   local picker = (not ui or ui == "picker") and snacks()
   if picker then
-    return pick(picker, { title = title, items = items })
+    return pick(picker, { title = title, items = items, layout = { preset = "telescope" } })
   end
   if not ui then
     return vim.ui.select(items, { prompt = title, format_item = function(item) return item.text end }, function(item)

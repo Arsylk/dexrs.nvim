@@ -182,6 +182,33 @@ function M.complete(lead, line, pos)
   return vim.tbl_filter(function(s) return vim.startswith(s, lead) end, values)
 end
 
+local function apply_maps(buf, state)
+  for _, key in ipairs(state.maps) do
+    pcall(vim.keymap.del, "n", key, { buffer = buf })
+  end
+  state.maps = {}
+  local function map(key, spec)
+    if key and key ~= "" then
+      state.maps[#state.maps + 1] = key
+      vim.keymap.set("n", key, function()
+        M.run(spec[1])
+      end, { buffer = buf, desc = spec[2]:lower() })
+    end
+  end
+  for _, spec in ipairs(specs) do
+    local name = spec[4] or spec[1]
+    if state.file or vim.tbl_contains({ "smali", "classes", "methods", "fields", "where", "export", "reindex" }, name) then
+      local key = config.options.keys[name]
+      if config.options.prefix and key and key ~= "" then
+        map(config.options.prefix .. key, spec)
+      end
+      if config.options.lsp_keys then
+        map(config.options.lsp_keys[name], spec)
+      end
+    end
+  end
+end
+
 function M.attach(buf)
   if attached[buf] then return end
   local root, file = context.source(buf)
@@ -199,20 +226,7 @@ function M.attach(buf)
       if attached[buf] == state and vim.api.nvim_buf_is_loaded(buf) then update_outline(buf, state) end
     end, 50)
   end
-  local function map(key, spec)
-    if key and key ~= "" then
-      state.maps[#state.maps + 1] = key
-      vim.keymap.set("n", key, function() M.run(spec[1]) end, { buffer = buf, desc = "Dexrs: " .. spec[2] })
-    end
-  end
-  for _, spec in ipairs(specs) do
-    local name = spec[4] or spec[1]
-    if file or vim.tbl_contains({ "smali", "classes", "methods", "fields", "where", "export", "reindex" }, name) then
-      local key = config.options.keys[name]
-      if config.options.prefix and key and key ~= "" then map(config.options.prefix .. key, spec) end
-      if config.options.lsp_keys then map(config.options.lsp_keys[name], spec) end
-    end
-  end
+  apply_maps(buf, state)
 end
 
 function M.setup(opts)
@@ -230,6 +244,18 @@ function M.setup(opts)
   local group = vim.api.nvim_create_augroup("DexrsNav", { clear = true })
   vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, {
     group = group, pattern = { "*.java", "*.kt" }, callback = function(a) M.attach(a.buf) end,
+  })
+  vim.api.nvim_create_autocmd("LspAttach", {
+    group = group,
+    callback = function(a)
+      -- LSP-local gd/gr/K maps are installed after BufReadPost. Restore the
+      -- dex-rs equivalents only in export buffers, after the server attaches.
+      vim.schedule(function()
+        if attached[a.buf] and vim.api.nvim_buf_is_loaded(a.buf) then
+          apply_maps(a.buf, attached[a.buf])
+        end
+      end)
+    end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", { group = group, callback = function(a) attached[a.buf] = nil end })
   vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = function()

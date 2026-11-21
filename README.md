@@ -39,7 +39,7 @@ Open any `.java` file with a `.java.map` beside it. The plugin walks up to `repo
 | `status` | | Show the export root, index counts and input. |
 | *(no subcommand)* | | Open command help. |
 
-Maps are buffer-local. Subcommands, file arguments and reference views complete with `<Tab>`. Escape spaces in Ex paths as `\ `. For a statusline plugin, use `require("dexrs").statusline` as a component. It reads the cached outline without making a request on each redraw.
+Maps are buffer-local. Subcommands, file arguments and reference views complete with `<Tab>`. Escape spaces in Ex paths as `\ `. If an LSP server attaches later, the plugin restores `gd`, `gr`, and `K` only in export buffers; ordinary Java buffers keep their LSP mappings. For a statusline plugin, use `require("dexrs").statusline` as a component. It reads the cached outline without making a request on each redraw.
 
 Snacks streams the cached class/member lists. With `vim.ui.select`, the plugin asks for a narrower substring above `select_limit` (default 1000). The optional command filter matches the printed name or descriptor before either picker opens.
 
