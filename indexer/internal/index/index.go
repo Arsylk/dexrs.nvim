@@ -26,12 +26,13 @@ import (
 	"time"
 
 	"dexrsnav/internal/dex"
+	"dexrsnav/internal/nav"
 	"dexrsnav/internal/program"
 	"dexrsnav/internal/srcmap"
 )
 
 // Version is bumped whenever the index layout or its meaning changes.
-const Version = 3
+const Version = 4
 
 // Dir is the cache directory inside an export.
 const Dir = ".dexrs-nvim"
@@ -48,11 +49,18 @@ type Meta struct {
 	ReportSize  int64  `json:"report_size"`
 	ReportMtime int64  `json:"report_mtime"`
 	ReportSHA   string `json:"report_sha256"`
+	HasNav      bool   `json:"has_nav"`
+	NavSize     int64  `json:"nav_size,omitempty"`
+	NavMtime    int64  `json:"nav_mtime,omitempty"`
+	NavSHA      string `json:"nav_sha256,omitempty"`
+	InputSHA    string `json:"input_sha256,omitempty"`
+	Target      string `json:"target,omitempty"`
 	BuiltAt     string `json:"built_at"`
 	BuildMillis int64  `json:"build_ms"`
 	Files       int    `json:"files"`
 	Decls       int    `json:"decls"`
 	Sites       int    `json:"sites"`
+	Refs        int    `json:"refs,omitempty"`
 	Classes     int    `json:"classes"`
 	Methods     int    `json:"methods"`
 	Fields      int    `json:"fields"`
@@ -88,6 +96,7 @@ type Index struct {
 	ExprMethod, ExprFile []uint32
 
 	Prog *program.Program
+	Nav  *nav.Data
 
 	// derived at load
 	declsOf map[srcmap.Member][]uint32
@@ -153,6 +162,15 @@ func Current(root, input string) Meta {
 	rp := filepath.Join(root, "report.json")
 	m.ReportSize, m.ReportMtime = fileStamp(rp)
 	m.ReportSHA = sha(rp)
+	np := filepath.Join(root, nav.FileName)
+	if sz, mt := fileStamp(np); sz >= 0 {
+		m.HasNav = true
+		m.NavSize, m.NavMtime = sz, mt
+		// Avoid hashing multi-hundred-MB nav.jsonl on every open unless small; size+mtime+report_sha already detect changes.
+		if sz <= 64<<20 {
+			m.NavSHA = sha(np)
+		}
+	}
 	if input != "" {
 		m.InputSize, m.InputMtime = fileStamp(input)
 	}
@@ -163,7 +181,8 @@ func Current(root, input string) Meta {
 func Fresh(stored, cur Meta) bool {
 	return stored.Version == cur.Version && stored.Input == cur.Input &&
 		stored.InputSize == cur.InputSize && stored.InputMtime == cur.InputMtime &&
-		stored.ReportSize == cur.ReportSize && stored.ReportMtime == cur.ReportMtime && stored.ReportSHA == cur.ReportSHA
+		stored.ReportSize == cur.ReportSize && stored.ReportMtime == cur.ReportMtime && stored.ReportSHA == cur.ReportSHA &&
+		stored.HasNav == cur.HasNav && stored.NavSize == cur.NavSize && stored.NavMtime == cur.NavMtime && stored.NavSHA == cur.NavSHA
 }
 
 // ReadMeta reads the stored meta.json of root.
@@ -300,7 +319,7 @@ func Build(root, input string, progress Progress) (*Index, error) {
 	}
 	idx := &Index{Root: root, Files: files}
 
-	// The program, in parallel with the maps.
+	// The program and nav.jsonl, in parallel with the maps.
 	var prog *program.Program
 	var progErr error
 	var wgProg sync.WaitGroup
@@ -309,6 +328,24 @@ func Build(root, input string, progress Progress) (*Index, error) {
 		go func() {
 			defer wgProg.Done()
 			prog, progErr = program.Load(input)
+		}()
+	}
+
+	var navData *nav.Data
+	var navErr error
+	var wgNav sync.WaitGroup
+	navPath := filepath.Join(root, nav.FileName)
+	if _, err := os.Stat(navPath); err == nil {
+		fileMap := make(map[string]uint32, len(files))
+		for i, rel := range files {
+			fileMap[rel] = uint32(i)
+		}
+		wgNav.Add(1)
+		go func() {
+			defer wgNav.Done()
+			navData, navErr = nav.Load(navPath, len(files), fileMap, func(done, total int) {
+				progress("nav", done, total)
+			})
 		}()
 	}
 
@@ -343,7 +380,12 @@ func Build(root, input string, progress Progress) (*Index, error) {
 	if progErr != nil {
 		return nil, fmt.Errorf("input %s: %w", input, progErr)
 	}
+	wgNav.Wait()
+	if navErr != nil {
+		return nil, fmt.Errorf("%s: %w", nav.FileName, navErr)
+	}
 	idx.Prog = prog
+	idx.Nav = navData
 
 	type em struct{ m, f uint32 }
 	var exprs []em
@@ -393,6 +435,20 @@ func Build(root, input string, progress Progress) (*Index, error) {
 	idx.Meta.BuiltAt = time.Now().UTC().Format(time.RFC3339)
 	idx.Meta.Files = len(files)
 	idx.Meta.Decls = len(idx.DeclKind)
+	if navData != nil {
+		idx.Meta.InputSHA = navData.InputSHA
+		idx.Meta.Target = navData.Target
+		idx.Meta.Refs = len(navData.RefFile)
+		if idx.Meta.Classes == 0 {
+			idx.Meta.Classes = len(navData.ClassIDs)
+		}
+		if idx.Meta.Methods == 0 {
+			idx.Meta.Methods = len(navData.MethodIDs)
+		}
+		if idx.Meta.Fields == 0 {
+			idx.Meta.Fields = len(navData.FieldIDs)
+		}
+	}
 	if prog != nil {
 		idx.Meta.Sites = len(prog.SiteCU)
 		idx.Meta.Classes = len(prog.ClassType)
@@ -447,6 +503,9 @@ func (x *Index) derive() {
 		if _, ok := x.absBy[h]; !ok {
 			x.absBy[h] = x.AbsBy[i]
 		}
+	}
+	if x.Nav != nil {
+		x.Nav.Derive()
 	}
 }
 

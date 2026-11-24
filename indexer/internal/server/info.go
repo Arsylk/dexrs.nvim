@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"dexrsnav/internal/nav"
 	"dexrsnav/internal/program"
 	"dexrsnav/internal/srcmap"
 )
@@ -108,33 +109,70 @@ func accessWords(acc uint32, method bool) string {
 	return strings.Join(out, " ")
 }
 
+func formatFold(fe nav.FoldEntry) string {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("@0x%x %s", fe.At, fe.Fold.Kind))
+	if len(fe.Fold.Value) > 0 && string(fe.Fold.Value) != "null" {
+		parts = append(parts, "value="+string(fe.Fold.Value))
+	}
+	if len(fe.Fold.Root) > 0 && string(fe.Fold.Root) != "null" {
+		parts = append(parts, "root="+string(fe.Fold.Root))
+	}
+	if fe.Fold.Assumption != nil && *fe.Fold.Assumption != "" {
+		parts = append(parts, "assumption="+*fe.Fold.Assumption)
+	}
+	return strings.Join(parts, " ")
+}
+
 // info describes the member at the cursor (or the given target).
 func (s *Server) info(req *Request) (any, error) {
 	t, err := s.reqSym(req)
 	if err != nil {
 		return nil, err
 	}
+	var curFile uint32 = none
+	var curOff uint32
+	if req.Target == nil {
+		if f, _, off, perr := s.position(req); perr == nil {
+			curFile, curOff = f, off
+		}
+	}
 	// Info is about the member the cursor is in when it names nothing more precise.
-	if t.Kind == 0 && req.Target == nil {
-		if f, _, off, err := s.position(req); err == nil {
-			if m, err := s.srcMap(f); err == nil {
-				if i := m.Innermost(off, func(sp srcmap.Span) bool { return sp.Kind != srcmap.KExpr }); i >= 0 {
-					sp := m.Spans[i]
-					t = sym{Kind: sp.Kind, ID: sp.ID, Exact: true, How: "the declaration the cursor is in"}
-				}
+	if t.Kind == 0 && req.Target == nil && curFile != none {
+		if m, err := s.srcMap(curFile); err == nil {
+			if i := m.Innermost(curOff, func(sp srcmap.Span) bool { return sp.Kind != srcmap.KExpr }); i >= 0 {
+				sp := m.Spans[i]
+				t = sym{Kind: sp.Kind, ID: sp.ID, Exact: true, How: "the declaration the cursor is in"}
 			}
 		}
 	}
-	x, p := s.x, s.x.Prog
+	x, p, n := s.x, s.x.Prog, s.x.Nav
 	out := map[string]any{"target": s.symJSON(t)}
 	var lines []string
 	add := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 	if t.Kind == 0 {
+		// Even when no symbol sits directly under the cursor, show a string-decrypt fold if hovering one.
+		if n != nil && curFile != none {
+			if u, err := s.navUnit(curFile); err == nil && u != nil {
+				if folds := u.FoldsAt(curOff); len(folds) > 0 {
+					for _, fe := range folds {
+						add("fold:        %s", formatFold(fe))
+					}
+					out["lines"] = lines
+					return out, nil
+				}
+			}
+		}
 		return map[string]any{"target": s.symJSON(t), "lines": []string{"Nothing under the cursor (" + t.How + ")"}}, nil
 	}
 	if t.ID == none {
 		add("%s %s", kindWord(t.Kind), t.Outside)
 		add("declared outside the program (framework or library)")
+		if n != nil && t.NavTargetKind != 0 {
+			if cnt := n.RefCountForTarget(t.NavTargetKind, t.NavTargetID); cnt > 0 {
+				add("references:  %d printed sites in this export", cnt)
+			}
+		}
 		out["lines"] = lines
 		return out, nil
 	}
@@ -145,8 +183,52 @@ func (s *Server) info(req *Request) (any, error) {
 			add("printed:     %s", h)
 		}
 	}
+	if desc := s.describe(t.Kind, t.ID); desc != "" {
+		add("descriptor:  %s", desc)
+	}
+	// Rename provenance from nav.jsonl.
+	if n != nil {
+		switch t.Kind {
+		case srcmap.KClass:
+			if tid, ok := n.TypeByDesc(n.ClassDesc(t.ID)); ok {
+				if rn, ok := n.ClassRenames[tid]; ok {
+					add("renamed:     from %s", rn.Original)
+				}
+			}
+		case srcmap.KField:
+			if rn, ok := n.FieldRenames[t.ID]; ok {
+				add("renamed:     from %s", rn.Original)
+			}
+		case srcmap.KMethod:
+			if rn, ok := n.MethodRenames[t.ID]; ok {
+				add("renamed:     from %s", rn.Original)
+			}
+		}
+	}
+	// Exact method tier from nav.jsonl (overrides report.json's "1 or 2" guesswork).
+	hasNavTier := false
+	if n != nil && t.Kind == srcmap.KMethod {
+		if ti, ok := n.Tiers[t.ID]; ok {
+			hasNavTier = true
+			extra := []string{}
+			if !ti.HasCode {
+				extra = append(extra, "no code")
+			}
+			if ti.Hidden != nil && *ti.Hidden != "" {
+				extra = append(extra, "hidden: "+*ti.Hidden)
+			}
+			if ti.Bottom {
+				extra = append(extra, "bottom")
+			}
+			extra = append(extra, ti.Reasons...)
+			if len(extra) > 0 {
+				add("tier:        %s (%s)", ti.Tier, strings.Join(extra, ", "))
+			} else {
+				add("tier:        %s", ti.Tier)
+			}
+		}
+	}
 	if p != nil {
-		add("descriptor:  %s", s.describe(t.Kind, t.ID))
 		switch t.Kind {
 		case srcmap.KMethod:
 			if p.MethodDecl[t.ID] != none {
@@ -158,14 +240,20 @@ func (s *Server) info(req *Request) (any, error) {
 				add("code:        %s", code)
 			}
 			desc := p.MethodDescriptor(t.ID)
-			if i, ok := s.report.fallbackOf[desc]; ok {
-				fb := s.report.Fallbacks[i]
-				add("tier:        %d (%s)", fb.Tier, strings.Join(fb.Reasons, ", "))
-				for _, d := range fb.Details {
+			if !hasNavTier {
+				if i, ok := s.report.fallbackOf[desc]; ok {
+					fb := s.report.Fallbacks[i]
+					add("tier:        %d (%s)", fb.Tier, strings.Join(fb.Reasons, ", "))
+					for _, d := range fb.Details {
+						add("             %s", d)
+					}
+				} else if p.MethodCodeDex[t.ID] != none {
+					add("tier:        1 or 2 (report.json lists only tiers 3 and 4 as fallbacks)")
+				}
+			} else if i, ok := s.report.fallbackOf[desc]; ok {
+				for _, d := range s.report.Fallbacks[i].Details {
 					add("             %s", d)
 				}
-			} else if p.MethodCodeDex[t.ID] != none {
-				add("tier:        1 or 2 (report.json lists only tiers 3 and 4 as fallbacks)")
 			}
 			if i, ok := s.report.stageOf[desc]; ok {
 				st := s.report.Stage.Methods[i]
@@ -177,29 +265,45 @@ func (s *Server) info(req *Request) (any, error) {
 				}
 				add("deobf:       %s", strings.Join(parts, ", "))
 			}
-			lo, hi := p.Sites(t.ID)
-			r := s.reverse()
-			add("references:  %d sites in its code; called from %d sites", hi-lo, r.mOff[t.ID+1]-r.mOff[t.ID])
+			if n != nil {
+				add("references:  %d printed call sites", n.RefCountForTarget(nav.TargetMethod, t.ID))
+			} else {
+				lo, hi := p.Sites(t.ID)
+				r := s.reverse()
+				add("references:  %d sites in its code; called from %d sites", hi-lo, r.mOff[t.ID+1]-r.mOff[t.ID])
+			}
 			for _, sup := range p.Supers(t.ID) {
 				add("overrides:   %s", p.MethodDescriptor(sup))
 			}
-			if n := len(p.Overrides(t.ID)); n > 0 {
-				add("overridden:  by %d methods", n)
+			if nOverrides := len(p.Overrides(t.ID)); nOverrides > 0 {
+				add("overridden:  by %d methods", nOverrides)
 			}
 		case srcmap.KField:
 			if p.FieldDecl[t.ID] != none {
 				add("access:      %s", accessWords(p.FieldAccess[t.ID], false))
 			}
-			r := s.reverse()
-			reads, writes := 0, 0
-			for _, i := range r.fSites[r.fOff[t.ID]:r.fOff[t.ID+1]] {
-				if p.SiteKind[i] == program.SiteWrite {
-					writes++
-				} else {
-					reads++
+			if n != nil {
+				reads, writes := 0, 0
+				for _, rl := range n.RefsForTarget(nav.TargetField, t.ID) {
+					if rl.Kind == "field_write" {
+						writes++
+					} else {
+						reads++
+					}
 				}
+				add("references:  %d reads, %d writes", reads, writes)
+			} else {
+				r := s.reverse()
+				reads, writes := 0, 0
+				for _, i := range r.fSites[r.fOff[t.ID]:r.fOff[t.ID+1]] {
+					if p.SiteKind[i] == program.SiteWrite {
+						writes++
+					} else {
+						reads++
+					}
+				}
+				add("references:  %d reads, %d writes", reads, writes)
 			}
-			add("references:  %d reads, %d writes", reads, writes)
 		case srcmap.KClass:
 			add("access:      %s", accessWords(p.ClassAccess[t.ID], false))
 			if sup := p.ClassSuper[t.ID]; sup != none {
@@ -218,6 +322,55 @@ func (s *Server) info(req *Request) (any, error) {
 			for _, c := range s.report.SynthesisedConstructors {
 				if c == bn {
 					add("note:        prints a constructor dex-rs synthesised")
+				}
+			}
+		}
+	} else if n != nil {
+		// Exact nav-only counts when no APK/DEX input is attached.
+		switch t.Kind {
+		case srcmap.KMethod:
+			add("references:  %d printed call sites", n.RefCountForTarget(nav.TargetMethod, t.ID))
+		case srcmap.KField:
+			reads, writes := 0, 0
+			for _, rl := range n.RefsForTarget(nav.TargetField, t.ID) {
+				if rl.Kind == "field_write" {
+					writes++
+				} else {
+					reads++
+				}
+			}
+			add("references:  %d reads, %d writes", reads, writes)
+		case srcmap.KClass:
+			cnt := n.RefCountForTarget(nav.TargetClass, t.ID)
+			for _, tid := range n.TypeIDsForElement(n.ClassDesc(t.ID)) {
+				cnt += n.RefCountForTarget(nav.TargetType, tid)
+			}
+			add("references:  %d printed references", cnt)
+		}
+	}
+	// String-decrypt fold details from nav.jsonl (hovering a folded range, or summary for a method).
+	if n != nil {
+		var shownFolds []nav.FoldEntry
+		if curFile != none {
+			if u, err := s.navUnit(curFile); err == nil && u != nil {
+				shownFolds = u.FoldsAt(curOff)
+			}
+		}
+		if len(shownFolds) > 0 {
+			for _, fe := range shownFolds {
+				add("fold:        %s", formatFold(fe))
+			}
+		} else if t.Kind == srcmap.KMethod && len(ds) > 0 {
+			if u, err := s.navUnit(x.DeclFile[ds[0]]); err == nil && u != nil {
+				if mf := u.FoldsForMethod(t.ID); len(mf) > 0 {
+					add("folds:       %d string-decrypt fold(s)", len(mf))
+					for i, fe := range mf {
+						if i >= 5 {
+							add("             ... and %d more", len(mf)-i)
+							break
+						}
+						add("             %s", formatFold(fe))
+					}
 				}
 			}
 		}

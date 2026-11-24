@@ -34,6 +34,12 @@ M.defaults = {
   select_limit = 1000, -- ask for a filter before listing more entries in vim.ui.select
   export = {
     threads = 0, -- worker threads; 0 = the dexrs CLI default (one per core)
+    -- Output target: nil / "java" (default) or "kotlin".
+    target = nil,
+    -- Write nav.jsonl beside report.json (`dexrs export --nav`) for exact navigation.
+    nav = true,
+    -- Stream NDJSON progress (`dexrs export --progress=json`) into Neovim progress UI.
+    progress_json = true,
     -- "all" = every plugin `dexrs plugins` lists; or a list such as { "string-decrypt" }; {} = none.
     plugins = "all",
     -- -P options, e.g. { ["string-decrypt.comments"] = false }.

@@ -133,8 +133,9 @@ local specs = {
   { "status", "Show export and index status", function(c)
     client.request(c.root, { op = "status" }, function(r, err)
       if not r then return notify_error(err) end
-      echo(("%s: %d units, %d declarations; %s"):format(r.root, r.meta.files, r.meta.decls,
-        r.has_program and r.input or "no input (use :Dexrs input)"))
+      local src = r.has_nav and "nav.jsonl v1" or "map-only"
+      local inp = r.has_program and r.input or "no input (smali/implementations need :Dexrs input)"
+      echo(("%s: %d units, %d declarations [%s]; %s"):format(r.root, r.meta.files, r.meta.decls, src, inp))
     end)
   end },
 }
@@ -175,7 +176,7 @@ function M.complete(lead, line, pos)
     local args = vim.split(rest:gsub("\\ ", "_"), "%s+", { trimempty = true })
     local n = #args + (rest:match("[^\\]%s$") and 1 or 0)
     if n <= 3 then return vim.fn.getcompletion(lead, n <= 2 and "file" or "dir") end
-    values = { "--plugins", "-P" }
+    values = { "--plugins", "-P", "--target", "--nav", "--no-nav", "--rename-short", "--verify", "--compose-plain", "--kotlin-lib", "--no-tidy", "--no-jdk-helper" }
   elseif name == "references" or name == "references-supers" or name == "implementations" then
     values = { "picker", "quickfix", "trouble" }
   end

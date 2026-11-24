@@ -9,11 +9,11 @@ import (
 	"dexrsnav/internal/srcmap"
 )
 
-// smaliTarget names the method (and code unit) at the cursor of a Java file, so the client
+// smaliTarget names the method (and code unit) at the cursor of a Java/Kotlin file, so the client
 // can disassemble its class.
 func (s *Server) smaliTarget(req *Request) (any, error) {
-	p := s.x.Prog
-	if p == nil {
+	p, n := s.x.Prog, s.x.Nav
+	if s.x.Meta.Input == "" || (p == nil && n == nil) {
 		return nil, errors.New("no input artifact: smali needs it (:Dexrs input <apk>)")
 	}
 	f, _, off, err := s.position(req)
@@ -32,17 +32,34 @@ func (s *Server) smaliTarget(req *Request) (any, error) {
 		if j < 0 {
 			return nil, errors.New("no class or method at the cursor")
 		}
-		res["class"] = p.ClassDescriptor(m.Spans[j].ID)
+		var desc string
+		if n != nil {
+			desc = n.ClassDesc(m.Spans[j].ID)
+		}
+		if desc == "" && p != nil {
+			desc = p.ClassDescriptor(m.Spans[j].ID)
+		}
+		res["class"] = desc
 		return res, nil
 	}
 	sp := m.Spans[i]
 	mid := sp.ID
-	if mid >= uint32(len(p.MethodClass)) {
-		return nil, fmt.Errorf("method %d is not in the program", mid)
+	var owner, desc string
+	if n != nil {
+		if ow, nm, pr, ok := n.MethodParts(mid); ok {
+			owner, desc = ow, ow+"->"+nm+pr
+		}
 	}
-	res["class"] = p.TypeDescriptor(p.MethodClass[mid])
+	if owner == "" {
+		if p == nil || mid >= uint32(len(p.MethodClass)) {
+			return nil, fmt.Errorf("method %d is not in the program", mid)
+		}
+		owner = p.TypeDescriptor(p.MethodClass[mid])
+		desc = p.MethodDescriptor(mid)
+	}
+	res["class"] = owner
 	res["method"] = mid
-	res["descriptor"] = p.MethodDescriptor(mid)
+	res["descriptor"] = desc
 	if sp.Kind == srcmap.KExpr {
 		res["cu"] = sp.CU
 		res["exact"] = true
@@ -61,24 +78,49 @@ func (s *Server) readSmali(path string) (*smali.File, error) {
 }
 
 // smaliLocate returns the line of a smali file holding method req.Method's instruction at
-// code unit req.CU (its header when CU < 0). EXACT when the method's instruction count
-// matches its smali lines; otherwise the result says so.
+// code unit req.CU (its header when CU < 0). Uses `# @0x<hex>` offset tags from
+// `dexrs disasm --offsets` directly when present; falls back to DEX instruction ordinals.
 func (s *Server) smaliLocate(req *Request) (any, error) {
-	p := s.x.Prog
-	if p == nil || req.Method == nil {
-		return nil, errors.New("smali_locate needs the program and a method")
+	p, n := s.x.Prog, s.x.Nav
+	if (p == nil && n == nil) || req.Method == nil {
+		return nil, errors.New("smali_locate needs the index and a method")
 	}
 	sf, err := s.readSmali(req.Smali)
 	if err != nil {
 		return nil, err
 	}
 	mid := *req.Method
-	sm := sf.Find(p.Str(p.MethodName[mid]), p.ProtoDescriptor(p.MethodProto[mid]))
+	var name, proto, desc string
+	if n != nil {
+		if ow, nm, pr, ok := n.MethodParts(mid); ok {
+			name, proto, desc = nm, pr, ow+"->"+nm+pr
+		}
+	}
+	if name == "" && p != nil && mid < uint32(len(p.MethodName)) {
+		name, proto, desc = p.Str(p.MethodName[mid]), p.ProtoDescriptor(p.MethodProto[mid]), p.MethodDescriptor(mid)
+	}
+	sm := sf.Find(name, proto)
 	if sm == nil {
-		return nil, fmt.Errorf("%s is not in %s", p.MethodDescriptor(mid), req.Smali)
+		return nil, fmt.Errorf("%s is not in %s", desc, req.Smali)
 	}
 	res := map[string]any{"lnum": sm.Header + 1, "exact": true}
 	if req.CU == nil || *req.CU < 0 {
+		return res, nil
+	}
+	// Exact offset lookup from `dexrs disasm --offsets` (`# @0x<hex>`).
+	if sm.HasOffsets {
+		if line, ok := sm.LineOfOffset(*req.CU); ok {
+			res["lnum"] = line + 1
+			res["cu"] = *req.CU
+			return res, nil
+		}
+		res["note"] = fmt.Sprintf("code unit 0x%x is not an instruction start in smali", *req.CU)
+		res["exact"] = false
+		return res, nil
+	}
+	if p == nil {
+		res["note"] = "smali lacks --offsets tags and no DEX program is loaded"
+		res["exact"] = false
 		return res, nil
 	}
 	code, err := s.x.Code(mid)
@@ -108,17 +150,25 @@ func (s *Server) smaliLocate(req *Request) (any, error) {
 	return res, nil
 }
 
-// fromSmali maps a smali line back to the Java expression of that instruction.
+// fromSmali maps a smali line back to the Java/Kotlin expression of that instruction.
 func (s *Server) fromSmali(req *Request) (any, error) {
-	p := s.x.Prog
-	if p == nil {
-		return nil, errors.New("no input artifact")
+	p, n := s.x.Prog, s.x.Nav
+	if p == nil && n == nil {
+		return nil, errors.New("no input artifact or nav.jsonl")
 	}
 	sf, err := s.readSmali(req.Smali)
 	if err != nil {
 		return nil, err
 	}
-	cid := p.ClassOfType(p.TypeByDescriptor(sf.Class))
+	cid := none
+	if n != nil {
+		if id, ok := n.ClassByDesc(sf.Class); ok {
+			cid = id
+		}
+	}
+	if cid == none && p != nil {
+		cid = p.ClassOfType(p.TypeByDescriptor(sf.Class))
+	}
 	sm := sf.At(req.Line)
 	if sm == nil {
 		if cid == none {
@@ -127,26 +177,53 @@ func (s *Server) fromSmali(req *Request) (any, error) {
 		locs, note := s.definitionLocs(sym{Kind: srcmap.KClass, ID: cid, Exact: true})
 		return map[string]any{"locations": locs, "note": note}, nil
 	}
-	mid := p.MethodByDescriptor(sf.Class, sm.Name, sm.Proto)
+	mid := none
+	if n != nil {
+		if id, ok := n.MethodByDesc(sf.Class, sm.Name, sm.Proto); ok {
+			mid = id
+		}
+	}
+	if mid == none && p != nil {
+		mid = p.MethodByDescriptor(sf.Class, sm.Name, sm.Proto)
+	}
 	if mid == none {
 		return nil, fmt.Errorf("%s->%s%s is not a method of the program", sf.Class, sm.Name, sm.Proto)
 	}
-	k := sm.ItemAt(req.Line)
-	if req.Line <= sm.Header || k < 0 {
-		locs, note := s.definitionLocs(sym{Kind: srcmap.KMethod, ID: mid, Exact: true})
-		return map[string]any{"locations": locs, "note": note, "method": p.MethodDescriptor(mid)}, nil
-	}
-	code, err := s.x.Code(mid)
-	if err != nil {
-		return nil, err
-	}
-	if k >= len(code) {
-		k = len(code) - 1
-	}
-	cu := code[k].At
+	mDesc := s.describe(srcmap.KMethod, mid)
+	var cu uint32
 	note := ""
-	if len(code) != len(sm.Items) {
-		note = fmt.Sprintf("instruction count differs (smali %d, code %d)", len(sm.Items), len(code))
+	if req.Line <= sm.Header {
+		locs, dnote := s.definitionLocs(sym{Kind: srcmap.KMethod, ID: mid, Exact: true})
+		return map[string]any{"locations": locs, "note": dnote, "method": mDesc}, nil
+	}
+	if sm.HasOffsets {
+		off, ok := sm.OffsetAt(req.Line)
+		if !ok {
+			locs, dnote := s.definitionLocs(sym{Kind: srcmap.KMethod, ID: mid, Exact: true})
+			return map[string]any{"locations": locs, "note": dnote, "method": mDesc}, nil
+		}
+		cu = uint32(off)
+	} else {
+		k := sm.ItemAt(req.Line)
+		if k < 0 {
+			locs, dnote := s.definitionLocs(sym{Kind: srcmap.KMethod, ID: mid, Exact: true})
+			return map[string]any{"locations": locs, "note": dnote, "method": mDesc}, nil
+		}
+		if p == nil {
+			locs, dnote := s.definitionLocs(sym{Kind: srcmap.KMethod, ID: mid, Exact: true})
+			return map[string]any{"locations": locs, "note": "smali lacks --offsets tags; " + dnote, "method": mDesc}, nil
+		}
+		code, err := s.x.Code(mid)
+		if err != nil {
+			return nil, err
+		}
+		if k >= len(code) {
+			k = len(code) - 1
+		}
+		cu = code[k].At
+		if len(code) != len(sm.Items) {
+			note = fmt.Sprintf("instruction count differs (smali %d, code %d)", len(sm.Items), len(code))
+		}
 	}
 	// the exact span, else the nearest earlier expression, else the method
 	if f := s.x.ExprFileOf(mid); f != none {
@@ -166,18 +243,22 @@ func (s *Server) fromSmali(req *Request) (any, error) {
 			if best >= 0 {
 				l := s.loc(f, mp.Spans[best].Start, mp.Spans[best].End)
 				l.Exact = note == ""
-				return map[string]any{"locations": []Loc{l}, "cu": cu, "note": note, "method": p.MethodDescriptor(mid)}, nil
+				return map[string]any{"locations": []Loc{l}, "cu": cu, "note": note, "method": mDesc}, nil
 			}
 			if near >= 0 {
 				l := s.loc(f, mp.Spans[near].Start, mp.Spans[near].End)
-				msg := fmt.Sprintf("cu %d (%s) prints without a span of its own; nearest earlier expression (cu %d)", cu, s.opAt(mid, cu), nearCU)
+				op := ""
+				if p != nil {
+					op = " (" + s.opAt(mid, cu) + ")"
+				}
+				msg := fmt.Sprintf("cu 0x%x%s prints without a span of its own; nearest earlier expression (cu 0x%x)", cu, op, nearCU)
 				if note != "" {
 					msg += "; " + note
 				}
-				return map[string]any{"locations": []Loc{l}, "cu": cu, "note": msg, "method": p.MethodDescriptor(mid)}, nil
+				return map[string]any{"locations": []Loc{l}, "cu": cu, "note": msg, "method": mDesc}, nil
 			}
 		}
 	}
 	locs, n2 := s.definitionLocs(sym{Kind: srcmap.KMethod, ID: mid, Exact: true})
-	return map[string]any{"locations": locs, "cu": cu, "note": "no expression span for this method; its declaration " + n2, "method": p.MethodDescriptor(mid)}, nil
+	return map[string]any{"locations": locs, "cu": cu, "note": "no expression span for this method; its declaration " + n2, "method": mDesc}, nil
 }

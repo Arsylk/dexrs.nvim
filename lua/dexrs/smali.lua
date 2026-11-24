@@ -15,7 +15,7 @@ end
 -- replaces the older directories, so the cache survives sessions but never goes stale.
 local function cache_dir(root, meta)
   local key = vim.fn.sha256(table.concat({
-    meta.report_sha256 or "", meta.input or "", tostring(meta.input_size), tostring(meta.input_mtime),
+    "offsets-v1", meta.report_sha256 or "", meta.input or "", tostring(meta.input_size), tostring(meta.input_mtime),
   }, "\0")):sub(1, 16)
   local id = root .. "\0" .. key
   if dirs[id] then return dirs[id] end
@@ -97,9 +97,9 @@ function M.toggle(ctx)
           end)
         end)
       end
-      util.system({ config.options.dexrs, "disasm", "--class", target.class, s.meta.input }, { text = true }, callback(function(r)
+      util.system({ config.options.dexrs, "disasm", "--offsets", "--class", target.class, s.meta.input }, { text = true }, callback(function(r)
         if r.code ~= 0 then return warn(util.error(r, "disassembly failed")) end
-        -- The Go helper reads this exact disassembly when mapping line ordinals.
+        -- The Go helper reads the `# @0x<hex>` offset tags emitted by `dexrs disasm --offsets`.
         uv.fs_open(path, "w", 384, function(open_err, fd)
           if open_err then return vim.schedule(function() warn(open_err) end) end
           uv.fs_write(fd, r.stdout, 0, function(write_err, written)

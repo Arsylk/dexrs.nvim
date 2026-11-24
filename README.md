@@ -19,7 +19,12 @@ go build -o ../bin/dexrs-nav ./cmd/dexrs-nav
 
 ## Open an export
 
-Open any `.java` file with a `.java.map` beside it. The plugin walks up to the `report.json` dex-rs wrote and makes the buffer read-only. For an export made outside Neovim, run `:Dexrs input /path/to/app.apk` once. Use the **original** APK or DEX, not a different build of the same app. Without it, the plugin can list and jump to printed declarations, but it cannot read instruction operands, find bytecode references, or show smali. You can also `:cd` to the export to use the pickers without opening a source file first.
+Open any `.java` or `.kt` file with a `.map` beside it. The plugin walks up to the `report.json` dex-rs wrote and makes the buffer read-only.
+
+- **Exports with `nav.jsonl` (`dexrs export --nav`, enabled by default in `:Dexrs export`):** exact identifier-range definitions and references (zero `[approx]` hits), full DEX descriptors in pickers, exact per-method tiers, rename provenance (`renamed from`), and string-decrypt fold details in hover work immediately—even without `:Dexrs input`. Associate the original APK or DEX with `:Dexrs input /path/to/app.apk` if you also want smali views (`dexrs disasm --offsets`), `implementations`, or `references-supers`.
+- **Legacy exports without `nav.jsonl`:** run `:Dexrs input /path/to/app.apk` once (using the exact original APK or DEX) to index bytecode instructions and references via the legacy DEX fallback.
+
+You can also `:cd` to the export to use the pickers without opening a source file first.
 
 | `:Dexrs` subcommand | Default keys | Action |
 |---|---|---|
@@ -27,13 +32,13 @@ Open any `.java` file with a `.java.map` beside it. The plugin walks up to the `
 | `references [picker\|quickfix\|trouble]` | `<leader>dr`, `gr` | Find static references. Defaults to Snacks, or quickfix without Snacks. |
 | `references-supers [picker\|quickfix\|trouble]` | `<leader>dR` | Include calls through overridden declarations that may dispatch here. |
 | `implementations [picker\|quickfix\|trouble]` | `<leader>dI` | Find overriding methods or subtypes. |
-| `info` | `<leader>di`, `K` | Show descriptor, fallback tier and reasons when reported, and available deobfuscation notes. |
-| `smali` | `<leader>ds` | Toggle between source provenance and the corresponding smali. |
+| `info` | `<leader>di`, `K` | Show descriptor, exact tier, rename provenance, string-decrypt fold records, and deobfuscation notes. |
+| `smali` | `<leader>ds` | Toggle between source provenance and `dexrs disasm --offsets` smali. |
 | `classes [filter]` | `<leader>dc` | Browse printed classes. |
 | `methods [filter]` | `<leader>dm` | Browse printed methods. |
 | `fields [filter]` | `<leader>df` | Browse printed fields. |
 | `where` | `<leader>dw` | Show the unit and enclosing member. |
-| `export [input [dir]] [--plugins ID,...] [-P KEY=VALUE]` | `<leader>de` | Export an APK or DEX. Prompts for missing paths; options on the command line require both paths. |
+| `export [input [dir]] [--target java\|kotlin] [--nav\|--no-nav] [--plugins ID,...] [-P KEY=VALUE] ...` | `<leader>de` | Export an APK or DEX with `--nav` and `--progress=json` by default. Prompts for missing paths. |
 | `input [path]` | | Associate the original APK or DEX. |
 | `reindex` | `<leader>dx` | Force a rebuild. |
 | `status` | | Show the export root, index counts and input. |
@@ -55,7 +60,7 @@ Snacks streams the cached class/member lists. With `vim.ui.select`, the plugin a
 
 By default every export enables every plugin the CLI was built with (`export.plugins = "all"`, read from `dexrs plugins`). When string-decrypt is on and no `string-decrypt.min-sdk` option is set, an APK's `minSdkVersion` comes from `aapt2 dump badging` (`export.min_sdk = "auto"`); a DEX has no manifest, so it uses `export.min_sdk_fallback`, or the plugin's own default when that is nil. `--plugins` and `-P` on the command line override these.
 
-Use a new or empty output directory. The command allows only one export at a time per Neovim instance, passes `--threads` when `export.threads` is set, and opens the class picker when indexing finishes. Export progress shows elapsed time because this `dexrs export` does not emit intermediate counts. Indexing reports map counts.
+Use a new or empty output directory. The command allows only one export at a time per Neovim instance, passes `--nav` (`export.nav = true`), `--progress=json` (`export.progress_json = true`), `--target` when `export.target` is set, and `--threads` when `export.threads` is set, and opens the class picker when indexing finishes. Export progress streams real `plan`/`export` `done/total` counts and percentages from `dexrs export --progress=json`. Indexing reports `nav` and `maps` counts.
 
 Example options for the lazy spec's `opts` or `require("dexrs").setup(...)`:
 
@@ -69,6 +74,9 @@ Example options for the lazy spec's `opts` or `require("dexrs").setup(...)`:
   -- picker = "select", -- force vim.ui.select for declaration pickers
   open_binary = "ask", -- opening a .dex/.apk: "ask", "export" or "off"
   export = {
+    target = nil, -- nil / "java" (default), or "kotlin"
+    nav = true, -- pass --nav to write nav.jsonl
+    progress_json = true, -- pass --progress=json for real progress bars
     plugins = "all", -- or a list such as { "string-decrypt" }; {} for none
     options = { ["string-decrypt.comments"] = false },
     min_sdk = "auto", -- APK minSdkVersion via aapt2; a number; or false
@@ -93,12 +101,10 @@ See `:help dexrs` for all options.
 
 ## Exactness and limits
 
-- Declaration IDs and expression provenance come from the maps, not grep. The Go helper mirrors dex-rs's DEX loading and ID interning order. It converts half-open UTF-16 map offsets to Neovim byte columns. At an expression it decodes the DEX operand at `(MethodId, CodeUnit)` and resolves the static declaration in the loaded class hierarchy. It does not predict runtime dispatch. Printed names help distinguish a class qualifier from a member and identify some signature types. Name-based search runs only when the map data does not identify the name: no span covers the cursor, the expression's instruction references nothing (a local's type, for example), or the name is not one of the declaration's descriptor types. It is always labelled heuristic, says why, and prefers the file's imports, then members of the enclosing classes, then the same package.
-- A reference with matching provenance points to the mapped expression range, not necessarily the identifier token. Some bytecode sites have no expression range because the printer folds, hides or falls back on a method. Those may point to a nearby expression, the constructor call, or the declaration instead, marked `[approx]`. Signature hits point to the declaration. Reflection, inlined constants, framework sources and some type uses such as imports and generic arguments are not fully indexed. Ambiguous interface lookup and hidden or synthesized member attribution are not equivalent to exact source identifier resolution.
-- Smali maps decoded instruction ordinals to lines in the text from `dexrs disasm --class`. The plugin checks instruction counts and reports mismatches or missing source spans. The return jump may land at a nearby expression or a declaration. The report gives exact per-method fallback tiers when it lists them; it does not distinguish tier 1 from tier 2 for every method.
-- `.kt` and `.kt.map` use the same indexing path. End-to-end navigation against the upcoming Kotlin exporter has not been tested. Generated sources and their maps must stay paired; a normal edit invalidates their positions.
-
-The most useful dex-rs addition would be a versioned export xref file with the input digest, a member ID-to-descriptor table, and resolved targets plus exact printed identifier ranges. That would remove the need to mirror dex-rs internals, and let dex-rs associate folded or hidden references at print time. A machine-readable disassembly address map and per-method tier would also remove current approximations.
+- **`nav.jsonl` v1 (primary path, `dexrs export --nav`):** when `nav.jsonl` is present beside `report.json`, definitions, references, descriptors, method tiers, rename provenance, and string-decrypt fold records come directly from dex-rs's versioned navigation export—no DEX ID mirroring and zero `[approx]` hits. Every reference span is the exact UTF-16 identifier range printed in `.java` or `.kt` (including calls, field reads/writes, `new`, casts, `instanceof`/`is`, class literals, catch types, type uses, imports, generic type arguments, and declarations). References to framework/library symbols are indexed too.
+- **Smali (`dexrs disasm --offsets`):** Java/Kotlin ↔ smali jumps match exact DEX code-unit offsets from `# @0x<hex>` tags directly without relying on instruction-count ordinals (falling back to ordinal matching only for older cached/pre-N1 smali files).
+- **Legacy exports (no `nav.jsonl`):** falls back seamlessly to `.map` + DEX instruction decoding via `:Dexrs input` (with `[approx]` markers where provenance was folded/hidden). Name-based fallback runs only when neither `nav.jsonl` nor `.map` identifies the cursor, and is always labelled heuristic.
+- **Kotlin `.kt` exports:** `.kt` and `.kt.map` plus `nav.jsonl` (`--target kotlin --nav`) are supported and tested end to end. Generated sources and their maps must stay paired; editing them invalidates positions.
 
 ## Cache and tests
 

@@ -9,15 +9,73 @@
 package smali
 
 import (
+	"strconv"
 	"strings"
 )
 
 // Method is one `.method` block.
 type Method struct {
-	Name, Proto string // "foo", "(I)V"
-	Header      int    // 0-based line of `.method`
-	End         int    // 0-based line of `.end method`
-	Items       []int  // 0-based lines of the instructions and payloads, in order
+	Name, Proto string  // "foo", "(I)V"
+	Header      int     // 0-based line of `.method`
+	End         int     // 0-based line of `.end method`
+	Items       []int   // 0-based lines of the instructions and payloads, in order
+	Offsets     []int64 // DEX code-unit offset per item from `# @0x<hex>`, or -1 when absent
+	HasOffsets  bool    // true when every item in the method carries an `@0x<hex>` offset tag
+}
+
+// parseOffset extracts the hex code-unit offset from a trailing `# @0x<hex>` or
+// `# @0x<hex>; <rest>` comment emitted by `dexrs disasm --offsets`.
+func parseOffset(line string) (int64, bool) {
+	// Scan outside string/char literals for `# @0x`.
+	inStr, inChar, esc := false, false, false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inStr {
+			if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if inChar {
+			if c == '\\' {
+				esc = true
+			} else if c == '\'' {
+				inChar = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '\'':
+			inChar = true
+		case '#':
+			rest := strings.TrimSpace(line[i+1:])
+			if !strings.HasPrefix(rest, "@0x") {
+				return -1, false
+			}
+			hexStr := rest[3:]
+			j := 0
+			for j < len(hexStr) && ((hexStr[j] >= '0' && hexStr[j] <= '9') || (hexStr[j] >= 'a' && hexStr[j] <= 'f') || (hexStr[j] >= 'A' && hexStr[j] <= 'F')) {
+				j++
+			}
+			if j == 0 {
+				return -1, false
+			}
+			v, err := strconv.ParseInt(hexStr[:j], 16, 64)
+			if err != nil {
+				return -1, false
+			}
+			return v, true
+		}
+	}
+	return -1, false
 }
 
 // File is a parsed smali file.
@@ -79,10 +137,28 @@ func Parse(text string) *File {
 			}
 			if isItem(l) {
 				cur.Items = append(cur.Items, i)
+				if off, ok := parseOffset(l); ok {
+					cur.Offsets = append(cur.Offsets, off)
+				} else {
+					cur.Offsets = append(cur.Offsets, -1)
+				}
 				if l[4] == '.' {
 					inPayload = true
 				}
 			}
+		}
+	}
+	for i := range f.Methods {
+		m := &f.Methods[i]
+		if len(m.Items) > 0 {
+			all := true
+			for _, o := range m.Offsets {
+				if o < 0 {
+					all = false
+					break
+				}
+			}
+			m.HasOffsets = all
 		}
 	}
 	return f
@@ -122,4 +198,31 @@ func (m *Method) ItemAt(l int) int {
 		}
 	}
 	return len(m.Items) - 1
+}
+
+// LineOfOffset returns the 0-based line number of the instruction/payload tagged with
+// code-unit offset cu when `disasm --offsets` was used.
+func (m *Method) LineOfOffset(cu int64) (int, bool) {
+	if !m.HasOffsets {
+		return -1, false
+	}
+	for k, off := range m.Offsets {
+		if off == cu {
+			return m.Items[k], true
+		}
+	}
+	return -1, false
+}
+
+// OffsetAt returns the DEX code-unit offset of the instruction/payload at or after 0-based
+// line l when `disasm --offsets` was used.
+func (m *Method) OffsetAt(l int) (int64, bool) {
+	if !m.HasOffsets {
+		return -1, false
+	}
+	k := m.ItemAt(l)
+	if k < 0 || k >= len(m.Offsets) || m.Offsets[k] < 0 {
+		return -1, false
+	}
+	return m.Offsets[k], true
 }

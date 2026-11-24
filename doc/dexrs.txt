@@ -10,10 +10,15 @@ with >lua
 or a lazy.nvim spec: >lua
     { dir = '/opt/github/dexrs.nvim', main = 'dexrs', opts = {} },
 <
-Open a .java (or .kt) file with a sidecar map. Its nearest ancestor with
+Open a .java or .kt file with a sidecar map. Its nearest ancestor with
 report.json is the export root. Mapped buffers are read-only by default.
-If you ran `dexrs export` outside Neovim, use `:Dexrs input` to associate
-its original APK or DEX. Without it, only map-only navigation is available.
+Exports created with `dexrs export --nav` (default in `:Dexrs export`) write
+`nav.jsonl` beside `report.json`, providing exact identifier-range definitions,
+references (zero [approx] hits), descriptors, per-method tiers, rename
+provenance, and string-decrypt fold records immediately without `:Dexrs input`.
+Associate the original APK or DEX with `:Dexrs input` for smali views
+(`dexrs disasm --offsets`), `implementations`, `references-supers`, or legacy
+exports without `nav.jsonl`.
 
 Commands                                                    *dexrs-commands*
 
@@ -46,19 +51,23 @@ Use `require('dexrs').statusline` as a Lua statusline component.
 Export                                                        *dexrs-export*
 
 `:Dexrs export` prompts for missing paths. Choose an empty or new directory.
-With both paths supplied you can also pass `--plugins ID,ID` and repeat `-P`
-for plugin options. For example: >vim
-    Dexrs export app.apk out --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
+With both paths supplied you can also pass `--target java|kotlin`,
+`--nav`/`--no-nav`, `--rename-short`, `--verify off|report|enforce`,
+`--compose-plain`, `--kotlin-lib JAR`, `--no-tidy`, `--plugins ID,ID`, and
+`-P PLUGIN.KEY=VALUE`. For example: >vim
+    Dexrs export app.apk out --target kotlin --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
 <
-By default it enables every plugin the CLI lists (`export.plugins = 'all'`)
-and, for string-decrypt, sets `string-decrypt.min-sdk` from an APK's
-minSdkVersion (`aapt2 dump badging`) unless an option gives it.
-It runs one export at a time; `export.threads` sets `--threads`.
+By default it enables `--nav`, `--progress=json`, every plugin the CLI lists
+(`export.plugins = 'all'`), and for string-decrypt sets
+`string-decrypt.min-sdk` from an APK's minSdkVersion (`aapt2 dump badging`)
+unless an option gives it. It runs one export at a time; `export.threads`
+sets `--threads`.
 
 Opening a .dex or .apk file (`nvim app.apk`, `:e`) asks whether to decompile
 it. The export goes to `<file>.dexrs/` beside it and is reused while it is
 newer than the file. See `open_binary` and `open_suffix`.
-It shows elapsed time during export, then indexes and opens the class picker.
+It streams real plan/export progress via `--progress=json`, then indexes and
+opens the class picker.
 
 Options                                                       *dexrs-options*
 
@@ -77,6 +86,9 @@ Pass these to setup() or in the lazy.nvim spec's `opts`:
     select_limit     1000 (maximum matches offered in vim.ui.select)
     progress         true (show progress messages)
     export.threads   0 (0 = dexrs CLI default, one per core)
+    export.target    nil (nil/'java' default, or 'kotlin')
+    export.nav       true (pass --nav to emit nav.jsonl)
+    export.progress_json true (pass --progress=json for live progress)
     open_binary      'ask' (opening .dex/.apk; 'export' always, 'off' never)
     open_suffix      '.dexrs' (export directory beside the opened file)
     export.plugins   'all' (every plugin the CLI lists; or a list of IDs)

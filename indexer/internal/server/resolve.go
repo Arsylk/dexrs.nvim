@@ -9,6 +9,7 @@ import (
 
 	"dexrsnav/internal/dex"
 	"dexrsnav/internal/index"
+	"dexrsnav/internal/nav"
 	"dexrsnav/internal/program"
 	"dexrsnav/internal/srcmap"
 )
@@ -30,6 +31,9 @@ type sym struct {
 	// Site is the reference instruction the cursor's expression came from, when any.
 	SiteMethod, SiteCU uint32
 	Op                 string
+	// NavTarget records the raw (t, id) from nav.jsonl when resolved through nav.jsonl.
+	NavTargetKind byte
+	NavTargetID   uint32
 }
 
 func kindWord(k uint8) string { return srcmap.KindName(k) }
@@ -47,6 +51,22 @@ func parseKind(s string) uint8 {
 }
 
 func (s *Server) describe(k uint8, id uint32) string {
+	if n := s.x.Nav; n != nil {
+		switch k {
+		case srcmap.KClass:
+			if desc := n.ClassDesc(id); desc != "" {
+				return desc
+			}
+		case srcmap.KMethod:
+			if desc := n.MethodDescriptor(id); desc != "" {
+				return desc
+			}
+		case srcmap.KField:
+			if desc := n.FieldDescriptor(id); desc != "" {
+				return desc
+			}
+		}
+	}
 	p := s.x.Prog
 	if p == nil {
 		if ds := s.x.Decls(k, id); len(ds) > 0 {
@@ -247,8 +267,78 @@ func (s *Server) throughAccessor(t sym) sym {
 	return t
 }
 
+// navRefSym resolves a nav.jsonl Ref directly without heuristics or DEX ID interning.
+func (s *Server) navRefSym(r *nav.Ref) sym {
+	x, n, p := s.x, s.x.Nav, s.x.Prog
+	if r == nil || n == nil || len(r.T) != 1 {
+		return sym{}
+	}
+	tk := r.T[0]
+	how := "exact (nav.jsonl): " + r.K
+	switch tk {
+	case nav.TargetClass:
+		return sym{Kind: srcmap.KClass, ID: r.ID, Exact: true, How: how, NavTargetKind: tk, NavTargetID: r.ID}
+	case nav.TargetType:
+		desc := n.TypeDesc(r.ID)
+		if cid, ok := n.ClassByDesc(desc); ok {
+			return sym{Kind: srcmap.KClass, ID: cid, Exact: true, How: how, NavTargetKind: tk, NavTargetID: r.ID}
+		}
+		return sym{Kind: srcmap.KClass, ID: none, Outside: desc, Exact: true, How: how + "; declared outside the program", NavTargetKind: tk, NavTargetID: r.ID}
+	case nav.TargetMethod:
+		mid := r.ID
+		if len(x.Decls(srcmap.KMethod, mid)) == 0 {
+			if _, absorbed := x.Absorber(srcmap.Member{Kind: srcmap.KMethod, ID: mid}); !absorbed && p != nil {
+				if d := p.ResolveMethod(mid); d != none {
+					mid = d
+				}
+			}
+		}
+		inProg := len(x.Decls(srcmap.KMethod, mid)) > 0
+		if !inProg {
+			_, inProg = x.Absorber(srcmap.Member{Kind: srcmap.KMethod, ID: mid})
+		}
+		if !inProg && p != nil && mid < uint32(len(p.MethodDecl)) && p.MethodDecl[mid] != none {
+			inProg = true
+		}
+		if inProg {
+			return sym{Kind: srcmap.KMethod, ID: mid, Exact: true, How: how, NavTargetKind: tk, NavTargetID: r.ID}
+		}
+		return sym{Kind: srcmap.KMethod, ID: none, Outside: n.MethodDescriptor(r.ID), Exact: true, How: how + "; declared outside the program", NavTargetKind: tk, NavTargetID: r.ID}
+	case nav.TargetField:
+		fid := r.ID
+		if len(x.Decls(srcmap.KField, fid)) == 0 {
+			if _, absorbed := x.Absorber(srcmap.Member{Kind: srcmap.KField, ID: fid}); !absorbed && p != nil {
+				if d := p.ResolveField(fid); d != none {
+					fid = d
+				}
+			}
+		}
+		inProg := len(x.Decls(srcmap.KField, fid)) > 0
+		if !inProg {
+			_, inProg = x.Absorber(srcmap.Member{Kind: srcmap.KField, ID: fid})
+		}
+		if !inProg && p != nil && fid < uint32(len(p.FieldDecl)) && p.FieldDecl[fid] != none {
+			inProg = true
+		}
+		if inProg {
+			return sym{Kind: srcmap.KField, ID: fid, Exact: true, How: how, NavTargetKind: tk, NavTargetID: r.ID}
+		}
+		return sym{Kind: srcmap.KField, ID: none, Outside: n.FieldDescriptor(r.ID), Exact: true, How: how + "; declared outside the program", NavTargetKind: tk, NavTargetID: r.ID}
+	}
+	return sym{}
+}
+
 // symAt resolves what the cursor at offset off of file f names.
 func (s *Server) symAt(f uint32, t *srcmap.Text, off uint32, word string) (sym, error) {
+	if s.x.Nav != nil {
+		if u, err := s.navUnit(f); err == nil && u != nil {
+			if r := u.InnermostRef(off); r != nil {
+				if res := s.navRefSym(r); res.Kind != 0 {
+					return res, nil
+				}
+			}
+		}
+	}
 	m, err := s.srcMap(f)
 	if err != nil {
 		return sym{}, err

@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"dexrsnav/internal/index"
+	"dexrsnav/internal/nav"
 	"dexrsnav/internal/srcmap"
 )
 
@@ -71,9 +72,10 @@ type Server struct {
 	root   string
 	report *Report
 
-	mu    sync.Mutex
-	texts *lru[*srcmap.Text]
-	maps  *lru[*srcmap.Map]
+	mu       sync.Mutex
+	texts    *lru[*srcmap.Text]
+	maps     *lru[*srcmap.Map]
+	navUnits *lru[*nav.Unit]
 
 	revOnce sync.Once
 	rev     *reverse
@@ -82,7 +84,13 @@ type Server struct {
 // New wraps a loaded index.
 func New(x *index.Index) *Server {
 	root, _ := filepath.Abs(x.Root)
-	s := &Server{x: x, root: root, texts: newLRU[*srcmap.Text](64), maps: newLRU[*srcmap.Map](64)}
+	s := &Server{
+		x:        x,
+		root:     root,
+		texts:    newLRU[*srcmap.Text](64),
+		maps:     newLRU[*srcmap.Map](64),
+		navUnits: newLRU[*nav.Unit](64),
+	}
 	s.report = loadReport(filepath.Join(root, "report.json"))
 	return s
 }
@@ -111,7 +119,7 @@ func Serve(root, input string, force bool, r io.Reader, w io.Writer) error {
 		return err
 	}
 	s := New(x)
-	emit(map[string]any{"event": "ready", "built": built, "meta": x.Meta, "has_program": x.Prog != nil})
+	emit(map[string]any{"event": "ready", "built": built, "meta": x.Meta, "has_program": x.Prog != nil, "has_nav": x.Nav != nil})
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<16), 1<<24)
 	for sc.Scan() {
@@ -172,7 +180,7 @@ func (s *Server) Handle(line []byte) (resp Response) {
 
 func (s *Server) status() any {
 	return map[string]any{"meta": s.x.Meta, "root": s.root, "has_program": s.x.Prog != nil,
-		"input": s.x.Meta.Input, "report": s.report.summary()}
+		"has_nav": s.x.Nav != nil, "input": s.x.Meta.Input, "report": s.report.summary()}
 }
 
 // rel converts a request path (absolute or relative to the root) to a relative path.
@@ -222,6 +230,24 @@ func (s *Server) srcMap(f uint32) (*srcmap.Map, error) {
 	}
 	s.maps.put(f, m)
 	return m, nil
+}
+
+func (s *Server) navUnit(f uint32) (*nav.Unit, error) {
+	n := s.x.Nav
+	if n == nil || int(f) >= len(n.UnitOff) || n.UnitOff[f] < 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.navUnits.get(f); ok {
+		return u, nil
+	}
+	u, err := nav.ReadUnit(filepath.Join(s.root, nav.FileName), n.UnitOff[f], n.UnitLen[f])
+	if err != nil {
+		return nil, err
+	}
+	s.navUnits.put(f, u)
+	return u, nil
 }
 
 // loc converts a UTF-16 range of file f to a Loc.

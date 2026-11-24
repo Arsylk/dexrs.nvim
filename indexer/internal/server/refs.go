@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"dexrsnav/internal/dex"
+	"dexrsnav/internal/nav"
 	"dexrsnav/internal/program"
 	"dexrsnav/internal/srcmap"
 )
@@ -185,12 +186,83 @@ func (s *Server) ctorCallOf(m, cu uint32) (uint32, bool) {
 	return 0, false
 }
 
+func (s *Server) navReferences(t sym, includeSupers bool) ([]Loc, string) {
+	n, p := s.x.Nav, s.x.Prog
+	var items []Loc
+	addRefs := func(rls []nav.RefLoc, note string) {
+		for _, rl := range rls {
+			l := s.loc(rl.File, rl.Start, rl.End)
+			l.Kind = rl.Kind
+			l.Exact = true
+			l.Note = note
+			items = append(items, l)
+		}
+	}
+	if t.Kind == 0 {
+		return []Loc{}, t.How
+	}
+	if t.ID == none {
+		if t.NavTargetKind != 0 {
+			addRefs(n.RefsForTarget(t.NavTargetKind, t.NavTargetID), "")
+			return sortLocs(items), ""
+		}
+		return []Loc{}, "the target is outside the program; references to it are not indexed"
+	}
+	switch t.Kind {
+	case srcmap.KMethod:
+		addRefs(n.RefsForTarget(nav.TargetMethod, t.ID), "")
+		if p != nil {
+			for _, other := range n.MethodRefs.Keys {
+				if other != t.ID && p.ResolveMethod(other) == t.ID {
+					addRefs(n.RefsForTarget(nav.TargetMethod, other), "")
+				}
+			}
+			if includeSupers {
+				for _, sup := range p.Supers(t.ID) {
+					note := "call of " + p.MethodDescriptor(sup) + ", may dispatch here"
+					addRefs(n.RefsForTarget(nav.TargetMethod, sup), note)
+					for _, other := range n.MethodRefs.Keys {
+						if other != sup && p.ResolveMethod(other) == sup {
+							addRefs(n.RefsForTarget(nav.TargetMethod, other), note)
+						}
+					}
+				}
+			}
+		}
+	case srcmap.KField:
+		addRefs(n.RefsForTarget(nav.TargetField, t.ID), "")
+		if p != nil {
+			for _, other := range n.FieldRefs.Keys {
+				if other != t.ID && p.ResolveField(other) == t.ID {
+					addRefs(n.RefsForTarget(nav.TargetField, other), "")
+				}
+			}
+		}
+	case srcmap.KClass:
+		addRefs(n.RefsForTarget(nav.TargetClass, t.ID), "")
+		if desc := n.ClassDesc(t.ID); desc != "" {
+			for _, tid := range n.TypeIDsForElement(desc) {
+				addRefs(n.RefsForTarget(nav.TargetType, tid), "")
+			}
+		}
+	}
+	return sortLocs(items), ""
+}
+
 func (s *Server) references(req *Request) (any, error) {
 	t, err := s.reqSym(req)
 	if err != nil {
 		return nil, err
 	}
 	res := map[string]any{"target": s.symJSON(t)}
+	if s.x.Nav != nil {
+		items, note := s.navReferences(t, req.IncludeSupers)
+		if note != "" {
+			res["note"] = note
+		}
+		res["items"] = items
+		return res, nil
+	}
 	p := s.x.Prog
 	if p == nil {
 		res["note"] = "no input artifact: references need the program's instructions (:Dexrs input <apk>)"

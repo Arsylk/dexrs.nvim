@@ -55,6 +55,7 @@ end
 
 local function fingerprint(root, input)
   return stamp(vim.fs.joinpath(root, "report.json")) .. "/"
+    .. stamp(vim.fs.joinpath(root, "nav.jsonl")) .. "/"
     .. stamp(vim.fs.joinpath(root, ".dexrs-nvim", "input")) .. "/"
     .. (input and stamp(input) or "-")
 end
@@ -102,7 +103,7 @@ local function receive(s, line)
   elseif msg.event == "progress" then
     s.index_progress = s.index_progress or util.progress("dexrs index")
     s.index_progress("Indexing: " .. msg.phase, "running",
-      msg.phase == "maps" and msg.total > 0 and math.floor(100 * msg.done / msg.total) or nil)
+      (msg.phase == "maps" or msg.phase == "nav") and msg.total > 0 and math.floor(100 * msg.done / msg.total) or nil)
   elseif msg.event == "error" then
     s.error = msg.error
   elseif s.pending[msg.id] then

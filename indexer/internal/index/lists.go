@@ -79,13 +79,32 @@ func (x *Index) Display(d uint32) string {
 	return owner + x.DeclName[d]
 }
 
-// Descriptor returns the dex descriptor of declaration d, or "" without the program.
+// Descriptor returns the dex descriptor of declaration d, from nav.jsonl or the program.
 func (x *Index) Descriptor(d uint32) string {
+	id := x.DeclID[d]
+	if n := x.Nav; n != nil {
+		switch x.DeclKind[d] {
+		case srcmap.KClass:
+			if desc := n.ClassDesc(id); desc != "" {
+				if x.DeclSynth[d] {
+					return desc + "-><init>()V"
+				}
+				return desc
+			}
+		case srcmap.KMethod:
+			if desc := n.MethodDescriptor(id); desc != "" {
+				return desc
+			}
+		case srcmap.KField:
+			if desc := n.FieldDescriptor(id); desc != "" {
+				return desc
+			}
+		}
+	}
 	p := x.Prog
 	if p == nil {
 		return ""
 	}
-	id := x.DeclID[d]
 	switch x.DeclKind[d] {
 	case srcmap.KClass:
 		if x.DeclSynth[d] {

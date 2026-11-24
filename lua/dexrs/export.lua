@@ -44,29 +44,51 @@ local function resolve_min_sdk(input, settings, cb)
   end)
 end
 
-local function parse_args(args, plugins, settings)
+local function parse_args(args, plugins, settings, opts)
+  local nav = opts.nav ~= false
+  local target = opts.target
+  local extra = {}
   local i = 1
   while i <= #args do
-    if args[i] == "--plugins" and args[i + 1] then
+    local a = args[i]
+    if a == "--plugins" and args[i + 1] then
       plugins = vim.split(args[i + 1], ",", { plain = true, trimempty = true })
-    elseif args[i] == "-P" and args[i + 1] and args[i + 1]:match("^[^=]+=") then
+      i = i + 2
+    elseif a == "-P" and args[i + 1] and args[i + 1]:match("^[^=]+=") then
       local key, value = args[i + 1]:match("^([^=]+)=(.*)$")
       settings[key] = value
+      i = i + 2
+    elseif a == "--target" and args[i + 1] then
+      target = args[i + 1]
+      i = i + 2
+    elseif (a == "--verify" or a == "--kotlin-lib") and args[i + 1] then
+      extra[#extra + 1] = a
+      extra[#extra + 1] = args[i + 1]
+      i = i + 2
+    elseif a == "--nav" then
+      nav = true
+      i = i + 1
+    elseif a == "--no-nav" then
+      nav = false
+      i = i + 1
+    elseif a == "--rename-short" or a == "--compose-plain" or a == "--no-tidy" or a == "--no-jdk-helper" then
+      extra[#extra + 1] = a
+      i = i + 1
     else
-      return nil, "Export options: --plugins ID,... or -P PLUGIN.KEY=VALUE"
+      return nil, "Export options: --plugins ID,... | -P K=V | --target java|kotlin | --nav/--no-nav | --rename-short | --verify MODE | --compose-plain | --kotlin-lib JAR | --no-tidy"
     end
-    i = i + 2
   end
-  return plugins
+  return { plugins = plugins, nav = nav, target = target, extra = extra }
 end
 
 --- Exports `input` into the new or empty directory `output`, indexes it and opens it as
 --- `export.open` says, or calls `done(output)` instead when given.
 ---@param input string
 ---@param output string
----@param args string[] --plugins / -P overrides
+---@param args string[] --plugins / -P / --target / --nav overrides
 ---@param done? fun(output: string)
-function M.run(input, output, args, done)
+---@param on_progress? fun(text: string)
+function M.run(input, output, args, done, on_progress)
   if running then return util.notify("An export is already running", vim.log.levels.WARN) end
   input, output = util.absolute(input), util.absolute(output)
   if vim.fn.filereadable(input) ~= 1 then return util.notify("Cannot read " .. input, vim.log.levels.ERROR) end
@@ -77,14 +99,18 @@ function M.run(input, output, args, done)
   end
   local opts = config.options.export
   local settings = vim.deepcopy(opts.options)
-  local plugins, err = parse_args(args, opts.plugins, settings)
+  local parsed, err = parse_args(args, opts.plugins, settings, opts)
   if err then return util.notify(err, vim.log.levels.ERROR) end
   running = true
-  resolve_plugins(plugins, function(ids)
+  resolve_plugins(parsed.plugins, function(ids)
     local function start(min_sdk)
       if min_sdk then settings["string-decrypt.min-sdk"] = min_sdk end
       local argv = { config.options.dexrs, "export", "-o", output }
       if opts.threads > 0 then vim.list_extend(argv, { "--threads", tostring(opts.threads) }) end
+      if parsed.target and parsed.target ~= "" then vim.list_extend(argv, { "--target", parsed.target }) end
+      if parsed.nav then argv[#argv + 1] = "--nav" end
+      local use_json_progress = opts.progress_json ~= false
+      if use_json_progress then argv[#argv + 1] = "--progress=json" end
       if #ids > 0 then vim.list_extend(argv, { "--plugins", table.concat(ids, ",") }) end
       for key, value in vim.spairs(settings) do
         -- Options of a plugin that is not enabled would make the CLI refuse the export.
@@ -93,27 +119,63 @@ function M.run(input, output, args, done)
         end
       end
       vim.list_extend(argv, opts.args)
+      vim.list_extend(argv, parsed.extra)
       argv[#argv + 1] = input
       local progress = util.progress("dexrs export")
       local started = vim.uv.hrtime()
       local timer = assert(vim.uv.new_timer())
       local label = vim.fs.basename(input)
+        .. (parsed.target and (" [" .. parsed.target .. "]") or "")
         .. (#ids > 0 and (" with " .. table.concat(ids, ", ")) or "")
         .. (settings["string-decrypt.min-sdk"] and vim.tbl_contains(ids, "string-decrypt")
           and (", min-sdk " .. settings["string-decrypt.min-sdk"]) or "")
-      local function tick()
-        if not timer:is_closing() then
-          progress(("Exporting %s (%ds)"):format(label, math.floor((vim.uv.hrtime() - started) / 1e9)))
+      local last_phase, last_done, last_total
+      local err_lines = {}
+      local function report_progress()
+        local elapsed = math.floor((vim.uv.hrtime() - started) / 1e9)
+        local msg, pct
+        if last_phase then
+          if last_total and last_total > 0 then
+            pct = math.min(99, math.floor(100 * last_done / last_total))
+            msg = ("Exporting %s: %s %d/%d (%ds)"):format(label, last_phase, last_done, last_total, elapsed)
+          else
+            msg = ("Exporting %s: %s (%ds)"):format(label, last_phase, elapsed)
+          end
+        else
+          msg = ("Exporting %s (%ds)"):format(label, elapsed)
         end
+        progress(msg, "running", pct)
+        if on_progress then on_progress(msg) end
+      end
+      local function tick()
+        if not timer:is_closing() then report_progress() end
       end
       tick()
       timer:start(3000, 3000, vim.schedule_wrap(tick))
-      util.system(argv, { text = true }, function(result)
+      local sys_opts = { text = true }
+      if use_json_progress then
+        sys_opts.stderr = util.lines(function(line)
+          local ok, ev = pcall(vim.json.decode, line)
+          if ok and type(ev) == "table" and type(ev.phase) == "string" then
+            last_phase, last_done, last_total = ev.phase, tonumber(ev.done) or 0, tonumber(ev.total) or 0
+            vim.schedule(function()
+              if running then report_progress() end
+            end)
+          elseif vim.trim(line) ~= "" then
+            err_lines[#err_lines + 1] = line
+          end
+        end)
+      end
+      util.system(argv, sys_opts, function(result)
         running = false
         timer:close()
         if result.code ~= 0 or not vim.uv.fs_stat(vim.fs.joinpath(output, "report.json")) then
           progress("Export failed", "failed")
-          if vim.trim(result.stderr or "") == "" then result.stderr = result.stdout end
+          if #err_lines > 0 then
+            result.stderr = table.concat(err_lines, "\n")
+          elseif vim.trim(result.stderr or "") == "" then
+            result.stderr = result.stdout
+          end
           return util.notify(util.error(result, "export failed"), vim.log.levels.ERROR)
         end
         progress("Export complete", "success", 100)

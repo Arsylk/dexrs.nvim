@@ -69,6 +69,8 @@ local function decompile(buf, file)
     export.run(file, dir, {}, function(out)
       show("done")
       export.open(file, out)
+    end, function(state)
+      show(state)
     end)
   end
   if not have then return fresh_export() end
