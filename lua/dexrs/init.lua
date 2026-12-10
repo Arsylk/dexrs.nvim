@@ -1,7 +1,6 @@
+-- Pure-Lua Neovim frontend for `dexrs lsp` (v0.2.0+).
 local config = require("dexrs.config")
-local client = require("dexrs.client")
 local context = require("dexrs.context")
-local dir = require("dexrs.dir")
 local lsp = require("dexrs.lsp")
 local picker = require("dexrs.picker")
 local util = require("dexrs.util")
@@ -12,117 +11,26 @@ local function notify_error(err) util.notify(err, vim.log.levels.ERROR) end
 local function echo(text) vim.api.nvim_echo({ { vim.fn.strtrans(text) } }, false, {}) end
 local function warn(text) util.notify(text, vim.log.levels.WARN) end
 
-local function query(ctx, op, fn, extra)
-  if not ctx.file then return warn("Open a mapped Java or Kotlin source buffer") end
-  if vim.bo[ctx.buf].modified then return warn("Source was edited; reload it to use its map") end
-  local req = vim.tbl_extend("force", ctx.request, extra or {}, { op = op })
-  client.request(ctx.root, req, function(result, err)
-    if not context.current(ctx) then return end
-    if not result then return notify_error(err) end
-    fn(result)
-  end)
-end
-
-local function heuristic(r)
-  if r.target and not r.target.exact and r.target.kind ~= "none" then warn(r.target.how) end
-end
-
-local function definition(ctx)
-  query(ctx, "definition", function(r)
-    heuristic(r)
-    local locs = r.locations
-    if r.note and r.note ~= "" then warn(r.note) end
-    local tag = ctx.request.word ~= "" and ctx.request.word or (r.target and r.target.name) or "dexrs"
-    if #locs == 1 then context.jump(locs[1], nil, tag) end
-    if #locs > 1 then picker.locations(locs, "Dexrs definitions", nil, tag) end
-  end)
-end
-
-local function references(ctx, op, supers, ui)
-  query(ctx, op, function(r)
-    heuristic(r)
-    if r.note and r.note ~= "" then return warn(r.note) end
-    local name = r.target.descriptor or r.target.name or "cursor"
-    local label = op == "references" and "Dexrs references" or "Dexrs implementations"
-    picker.locations(r.items, label .. ": " .. name, ui or config.options.references_ui)
-  end, { include_supers = supers })
-end
-
-local function info(ctx)
-  query(ctx, "info", function(r)
-    vim.lsp.util.open_floating_preview(r.lines, "plaintext", {
-      border = "rounded", focus_id = "dexrs.info", max_width = math.max(20, math.floor(vim.o.columns * 0.85)),
-      max_height = math.max(4, math.floor(vim.o.lines * 0.6)), wrap = true,
-    })
-  end)
-end
-
-local function fallbacks(ctx, ui)
-  if ctx.lsp or lsp.get_client(ctx.root, ctx.buf) then
-    return picker.fallbacks_lsp(ui == "all" and "all" or "cached")
-  end
-  client.request(ctx.root, { op = "fallbacks" }, function(r, err)
-    if not r then return notify_error(err) end
-    if not r.items or #r.items == 0 then
-      return util.notify("No fallback methods in this export (100% Tier 1/2!)")
-    end
-    picker.locations(r.items, ("Dexrs fallbacks (%d)"):format(#r.items), ui or config.options.references_ui)
-  end)
-end
-
-local function update_outline(buf, state)
-  if lsp.get_client(state.root, buf) then
-    return
-  end
-  client.request(state.root, { op = "outline", file = state.file }, function(r)
-    if attached[buf] ~= state then return end
-    state.outline = r
-    vim.cmd.redrawstatus()
-  end)
-end
-
-local function refresh(root)
-  for buf, state in pairs(attached) do
-    if state.root == root and state.file and vim.api.nvim_buf_is_loaded(buf) then
-      update_outline(buf, state)
-    end
-  end
-end
-
 function M.statusline(win)
   win = win or vim.g.statusline_winid or vim.api.nvim_get_current_win()
   if not vim.api.nvim_win_is_valid(win) then return "" end
   local buf = vim.api.nvim_win_get_buf(win)
-  if vim.b[buf].dexrs_dashboard then
-    local root = vim.b[buf].dexrs_dashboard.root
-    return root and ("dex-rs: " .. vim.fs.basename(root)) or "dex-rs"
-  end
   local state = attached[buf]
   if not state then return "" end
   if not state.file then return state.class or "" end
-  local outline = state.outline
-  if not outline then return vim.fs.basename(state.file) end
-  local row, col = unpack(vim.api.nvim_win_get_cursor(win))
-  local member
-  for _, decl in ipairs(outline.decls or {}) do
-    if decl.lnum > row then break end
-    if (row > decl.lnum or col >= decl.col) and (row < decl.end_lnum or (row == decl.end_lnum and col < decl.end_col)) then
-      member = decl
-    end
-  end
-  local unit = outline.unit ~= "" and outline.unit or vim.fs.basename(state.file)
-  return member and member.display ~= unit and (unit .. " | " .. (member.name ~= "" and member.name or member.display)) or unit
+  return vim.fs.basename(state.file)
 end
 
 local specs = {
-  { "definition", "Jump to definition", definition },
-  { "references", "Find references", function(c, a) references(c, "references", false, a[1]) end },
-  { "references-supers", "Find references including overridden declarations", function(c, a) references(c, "references", true, a[1]) end, "references_supers" },
-  { "implementations", "Find implementations", function(c, a) references(c, "implementations", false, a[1]) end },
-  { "info", "Show method/member info", info },
-  { "smali", "Toggle source and smali", function(c)
-    if not c.smali and not c.file then return warn("Open a mapped source buffer or a Dexrs smali view") end
-    if vim.bo[c.buf].modified then return warn("Source was edited; reload it to use its map") end
+  { "open", "Open an APK, DEX, or unpacked APK dir live in dexrs lsp", function(_, a)
+    require("dexrs.open").open_path(a[1], a[2])
+  end },
+  { "definition", "Jump to definition (LSP)", function() vim.lsp.buf.definition() end },
+  { "references", "Find references (LSP)", function() vim.lsp.buf.references() end },
+  { "implementations", "Find implementations (LSP)", function() vim.lsp.buf.implementation() end },
+  { "hover", "Show hover info (LSP)", function() vim.lsp.buf.hover() end },
+  { "smali", "Toggle source <-> smali", function(c)
+    if not c.smali and not c.file then return warn("Open a decompiled source buffer or a Dexrs smali view") end
     require("dexrs.smali").toggle(c)
   end },
   { "ir", "Show SSA IR for method at cursor", function(c)
@@ -133,6 +41,9 @@ local specs = {
   end },
   { "manifest", "Show decoded binary AndroidManifest.xml", function(c)
     require("dexrs.smali").show_manifest(c)
+  end },
+  { "resources", "Search resources.arsc entries", function(_, a)
+    picker.resources(table.concat(a, " "))
   end },
   { "packages", "Browse package tree & live filters", function(_, a)
     picker.packages({ prefix = a[1] })
@@ -211,67 +122,30 @@ local specs = {
       end
     end)
   end },
-  { "fallbacks", "Browse fallback methods", function(c, a) fallbacks(c, a[1]) end },
-  { "dashboard", "Open export dashboard", function(c)
-    require("dexrs.ui").open_export(c.root)
+  { "fallbacks", "Browse fallback/hollowed methods", function(_, a)
+    picker.fallbacks_lsp(a[1] == "all" and "all" or "cached")
   end },
-  { "open", "Open an APK, DEX, unpacked APK dir, or export", function(_, a)
-    require("dexrs.open").open_path(a[1], a[2])
-  end },
-  { "where", "Show unit and member at cursor", function(c)
-    if c.smali then return echo(c.smali.class) end
-    local state = attached[c.buf]
-    if state and state.outline then return echo(M.statusline(c.win)) end
-    query(c, "outline", function(r)
-      if attached[c.buf] then attached[c.buf].outline = r end
-      echo(M.statusline(c.win))
+  { "reload", "Reload project & sync .dexrs-project.json", function(c)
+    lsp.reload_project(c.root, function(_, err)
+      if err then return notify_error(err) end
+      util.notify("Reloaded dexrs project")
     end)
   end },
-  { "export", "Export an APK, DEX, or unpacked APK dir", function(_, a) require("dexrs.export").start(a) end },
-  { "input", "Associate the original APK, DEX, or unpacked dir", function(c, a)
-    local function set(path)
-      if not path or path == "" then return end
-      local abs = util.absolute(path)
-      client.ensure(c.root, function(s, err)
-        if not s then return notify_error(err) end
-        lsp.set_input(c.root, abs)
-        refresh(c.root)
-        echo("Dexrs input: " .. s.meta.input)
-      end, { input = abs })
-    end
-    if a[1] then set(a[1]) else vim.ui.input({ prompt = "Original APK, DEX, or unpacked dir: ", completion = "file" }, set) end
-  end },
-  { "reindex", "Rebuild the export index", function(c)
-    client.ensure(c.root, function(s, err)
-      if not s then return notify_error(err) end
-      lsp.reindex(c.root)
-      refresh(c.root)
-      echo(("Indexed %d units in %d ms"):format(s.meta.files, s.meta.build_ms))
-    end, { force = true })
-  end },
-  { "status", "Show project and index status", function(c)
-    if c.lsp or lsp.get_client(c.root, c.buf) then
-      return lsp.request(c.root, "dexrs/status", {}, function(r, err)
-        if err then return notify_error(err) end
-        local s = r.summary or r
-        echo(("%s [%s]: %d classes, %d methods, %d kotlin, rev %d, %d cached units"):format(
-          s.name or "dexrs", s.readiness or "ready", s.classCount or 0, s.methodCount or 0,
-          s.kotlinClassCount or 0, s.editsRevision or 0, s.cachedUnits or 0
-        ))
-      end, c.buf)
-    end
-    client.request(c.root, { op = "status" }, function(r, err)
-      if not r then return notify_error(err) end
-      local src = r.has_nav and "nav.jsonl v1" or "map-only"
-      local lsp_st = lsp.get_client(c.root) and "LSP attached" or "LSP standby"
-      local inp = r.has_program and r.input or "no input (smali/implementations need :Dexrs input)"
-      echo(("%s: %d units, %d declarations [%s, %s]; %s"):format(r.root, r.meta.files, r.meta.decls, src, lsp_st, inp))
-    end)
+  { "status", "Show active project status", function(c)
+    lsp.request(c.root, "dexrs/status", {}, function(r, err)
+      if err then return notify_error(err) end
+      local s = r.summary or r
+      echo(("%s [%s]: %d classes, %d methods, %d kotlin, rev %d, %d cached units"):format(
+        s.name or "dexrs", s.readiness or "ready", s.classCount or 0, s.methodCount or 0,
+        s.kotlinClassCount or 0, s.editsRevision or 0, s.cachedUnits or 0
+      ))
+    end, c.buf)
   end },
 }
 for _, kind in ipairs({ "classes", "methods", "fields" }) do
-  specs[#specs + 1] = { kind, "Pick " .. kind, function(c, a) picker.members(c.root, kind, table.concat(a, " ")) end }
+  specs[#specs + 1] = { kind, "Pick " .. kind, function(_, a) picker.symbols(kind, table.concat(a, " ")) end }
 end
+
 local commands = {}
 for _, spec in ipairs(specs) do commands[spec[1]] = spec end
 
@@ -279,36 +153,10 @@ function M.run(name, args)
   local spec = commands[name]
   if not spec then return warn("Unknown Dexrs subcommand: " .. tostring(name)) end
   args = args or {}
-  local lsp_only_cmds = {
-    packages = true, presets = true, exclude = true, strings = true, constants = true,
-    calls = true, path = true, manifest = true, ["import-mappings"] = true, ["export-mappings"] = true,
-  }
-  if name == "export" or name == "open" then return spec[3](nil, args) end
-  if lsp_only_cmds[name] then
-    return spec[3](context.context(), args)
-  end
-  if name == "references" or name == "references-supers" or name == "implementations" then
-    if #args > 1 or (args[1] and not vim.tbl_contains({ "picker", "quickfix", "trouble" }, args[1])) then
-      return warn("Expected picker, quickfix, or trouble")
-    end
-  elseif name == "fallbacks" then
-    if #args > 1 or (args[1] and not vim.tbl_contains({ "picker", "quickfix", "trouble", "cached", "all" }, args[1])) then
-      return warn("Expected picker, quickfix, trouble, cached, or all")
-    end
-  elseif name == "input" then
-    if #args > 1 then return warn("Escape spaces in the input path with a backslash") end
-  elseif not vim.tbl_contains({ "classes", "methods", "fields", "view", "comment" }, name) and #args > 0 then
-    return warn("Unexpected arguments for Dexrs " .. name)
-  end
+  if name == "open" then return spec[3](nil, args) end
   local ctx = context.context()
-  if not ctx.root and not ctx.lsp then
-    if name == "dashboard" then
-      local cur = dir.current_dir()
-      if dir.classify(cur) then
-        return require("dexrs.open").open_path(cur)
-      end
-    end
-    return warn("No active dex-rs project; open a source file, run :Dexrs open <apk>, or :cd to an APK/export")
+  if not ctx.lsp and not lsp.get_client(ctx.root, ctx.buf) then
+    return warn("No active dexrs LSP client; run :Dexrs open <apk|dex|dir>")
   end
   spec[3](ctx, args)
 end
@@ -319,21 +167,14 @@ function M.complete(lead, line, pos)
   local values = {}
   if not name then
     values = vim.tbl_keys(commands)
-  elseif name == "input" or name == "open" or name == "import-mappings" then
+  elseif name == "open" or name == "import-mappings" then
     return vim.fn.getcompletion(lead, "file")
   elseif name == "view" then
     values = { "java", "kotlin", "raw", "rename-short", "compose-plain" }
   elseif name == "export-mappings" then
     values = { "proguard", "tiny2", "jobf" }
-  elseif name == "export" then
-    local args = vim.split(rest:gsub("\\ ", "_"), "%s+", { trimempty = true })
-    local n = #args + (rest:match("[^\\]%s$") and 1 or 0)
-    if n <= 3 then return vim.fn.getcompletion(lead, n <= 2 and "file" or "dir") end
-    values = { "--plugins", "-P", "--target", "--nav", "--no-nav", "--rename-short", "--verify", "--compose-plain", "--kotlin-lib", "--no-tidy", "--no-jdk-helper" }
-  elseif name == "references" or name == "references-supers" or name == "implementations" then
-    values = { "picker", "quickfix", "trouble" }
   elseif name == "fallbacks" then
-    values = { "cached", "all", "picker", "quickfix", "trouble" }
+    values = { "cached", "all" }
   end
   table.sort(values)
   return vim.tbl_filter(function(s) return vim.startswith(s, lead) end, values)
@@ -344,27 +185,16 @@ local function apply_maps(buf, state)
     pcall(vim.keymap.del, "n", key, { buffer = buf })
   end
   state.maps = {}
-  local function map(key, spec)
-    if key and key ~= "" then
-      state.maps[#state.maps + 1] = key
-      vim.keymap.set("n", key, function()
-        M.run(spec[1])
-      end, { buffer = buf, desc = spec[2]:lower() })
-    end
-  end
-  local has_dexrs_lsp = lsp.get_client(state.root, buf) ~= nil
+  if not config.options.prefix then return end
   for _, spec in ipairs(specs) do
-    local name = spec[4] or spec[1]
-    if state.file or vim.tbl_contains({ "smali", "classes", "methods", "fields", "fallbacks", "dashboard", "where", "export", "reindex" }, name) then
-      local key = config.options.keys[name]
-      if config.options.prefix and key and key ~= "" then
-        map(config.options.prefix .. key, spec)
-      end
-      -- When the native `dexrs` LSP client is attached, leave gd/gr/K to native LSP bindings
-      -- (unless the user explicitly disabled LSP).
-      if config.options.lsp_keys and not has_dexrs_lsp then
-        map(config.options.lsp_keys[name], spec)
-      end
+    local name = spec[1]
+    local key = config.options.keys and config.options.keys[name]
+    if key and key ~= "" then
+      local lhs = config.options.prefix .. key
+      state.maps[#state.maps + 1] = lhs
+      vim.keymap.set("n", lhs, function()
+        M.run(name)
+      end, { buffer = buf, desc = "dexrs: " .. spec[2]:lower() })
     end
   end
 end
@@ -376,15 +206,9 @@ function M.attach(buf)
   if not root and not smali then return end
   local state = { root = root or smali.root, file = file, class = smali and smali.class, maps = {} }
   attached[buf] = state
-  if file then
-    if config.options.readonly and not vim.bo[buf].modified then
-      state.original = { vim.bo[buf].readonly, vim.bo[buf].modifiable }
-      vim.bo[buf].readonly, vim.bo[buf].modifiable = true, false
-    end
-    -- Warm the cache without starting a child for every buffer opened in a batch.
-    vim.defer_fn(function()
-      if attached[buf] == state and vim.api.nvim_buf_is_loaded(buf) then update_outline(buf, state) end
-    end, 50)
+  if file and config.options.readonly and not vim.bo[buf].modified then
+    state.original = { vim.bo[buf].readonly, vim.bo[buf].modifiable }
+    vim.bo[buf].readonly, vim.bo[buf].modifiable = true, false
   end
   apply_maps(buf, state)
 end
@@ -401,31 +225,31 @@ function M.setup(opts)
     end
   end
   attached = {}
-  local group = vim.api.nvim_create_augroup("DexrsNav", { clear = true })
+  local group = vim.api.nvim_create_augroup("DexrsLsp", { clear = true })
   vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, {
-    group = group, pattern = { "*.java", "*.kt" }, callback = function(a) M.attach(a.buf) end,
+    group = group,
+    pattern = { "*.java", "*.kt" },
+    callback = function(a) M.attach(a.buf) end,
   })
   vim.api.nvim_create_autocmd("LspAttach", {
     group = group,
     callback = function(a)
       local c = vim.lsp.get_client_by_id(a.data and a.data.client_id)
-      -- When another LSP (not dexrs) attaches to an export buffer and dexrs LSP isn't attached,
-      -- restore the dex-rs equivalents so export navigation keeps working.
       if c and c.name == "dexrs" then
-        return
+        M.attach(a.buf)
       end
-      vim.schedule(function()
-        if attached[a.buf] and vim.api.nvim_buf_is_loaded(a.buf) then
-          apply_maps(a.buf, attached[a.buf])
-        end
-      end)
     end,
   })
-  vim.api.nvim_create_autocmd("BufWipeout", { group = group, callback = function(a) attached[a.buf] = nil end })
-  vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = function()
-    client.stop()
-    if package.loaded["dexrs.smali"] then require("dexrs.smali").stop() end
-  end })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    callback = function(a) attached[a.buf] = nil end,
+  })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      if package.loaded["dexrs.smali"] then require("dexrs.smali").stop() end
+    end,
+  })
   lsp.setup()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) then M.attach(buf) end

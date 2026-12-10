@@ -1,6 +1,6 @@
--- Native Neovim LSP integration for `dexrs lsp` (v0.2.0+, Phase 5).
+-- Native Neovim LSP integration for `dexrs lsp` (v0.2.0+).
 local config = require("dexrs.config")
-local dir = require("dexrs.dir")
+local context = require("dexrs.context")
 local util = require("dexrs.util")
 local M = {}
 
@@ -48,12 +48,12 @@ function M.find_root(path)
   if not path or path == "" then return nil, nil end
   local abs = util.absolute(path)
 
-  local cache_proj = abs:match("^(.-/v1/projects/%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x)/src/")
+  local cache_proj = context.cache_project_root(abs)
   if cache_proj then
     return cache_proj, "cache"
   end
 
-  local export_root = dir.find_export_root(abs)
+  local export_root = context.find_export_root(abs)
   if export_root then
     return export_root, "export"
   end
@@ -151,10 +151,8 @@ function M.commands()
     ["dexrs.smali"] = function(command) jump_and_run("smali", command.arguments) end,
     ["dexrs.ir"] = function(command) jump_and_run("ir", command.arguments) end,
     ["dexrs.references"] = function(command) jump_and_run("references", command.arguments) end,
-    ["dexrs.referencesSupers"] = function(command) jump_and_run("references-supers", command.arguments) end,
     ["dexrs.implementations"] = function(command) jump_and_run("implementations", command.arguments) end,
-    ["dexrs.info"] = function(command) jump_and_run("info", command.arguments) end,
-    ["dexrs.dashboard"] = function() require("dexrs").run("dashboard") end,
+    ["dexrs.info"] = function(command) jump_and_run("status", command.arguments) end,
   }
 end
 
@@ -174,10 +172,6 @@ function M.config()
         local root, kind = M.find_root(vim.fs.joinpath(cfg.root_dir, "dummy.java"))
         if kind == "export" then
           vim.list_extend(argv, { "--export", root })
-          local paired = dir.auto_input(root)
-          if paired and paired ~= "" then
-            vim.list_extend(argv, { "--input", paired })
-          end
         elseif kind == "unpacked" then
           vim.list_extend(argv, { "--input", root })
           if opts.target and opts.target ~= "" then
@@ -227,10 +221,10 @@ function M.setup()
 end
 
 --- Send any LSP request to an active `dexrs` client.
+---@param root? string
 ---@param method string
 ---@param params? table
 ---@param cb fun(result: any, err?: string)
----@param root? string
 ---@param buf? integer
 ---@return boolean
 function M.request(root, method, params, cb, buf)
@@ -331,15 +325,6 @@ end
 --- Reload project on active client (re-checks input mtime/SHA-256 and syncs `.dexrs-project.json`).
 function M.reload_project(root, cb)
   return M.request(root, "dexrs/reloadProject", {}, cb)
-end
-
---- Legacy compatibility aliases.
-function M.reindex(root, cb)
-  return M.reload_project(root, cb)
-end
-
-function M.set_input(root, input, cb)
-  return M.open_project(input, {}, cb)
 end
 
 function M.is_configured()

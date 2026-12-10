@@ -1,5 +1,4 @@
--- Native Snacks.nvim (and vim.ui.select fallback) pickers for dexrs v0.2.0 LSP + legacy exports.
-local client = require("dexrs.client")
+-- Native Snacks.nvim (and vim.ui.select fallback) pickers for `dexrs lsp` (v0.2.0+).
 local config = require("dexrs.config")
 local context = require("dexrs.context")
 local lsp = require("dexrs.lsp")
@@ -556,118 +555,58 @@ function M.fallbacks_lsp(scope)
   end)
 end
 
--- ---------------------------------------------------------------------------
--- Legacy `dexrs-nav` list / location pickers (kept for old unpaired exports)
--- ---------------------------------------------------------------------------
-
-local function list_item(root, line)
-  local kind, label, path, row, col, id, desc = line:match("^([^\t]+)\t([^\t]*)\t([^\t]+)\t(%d+)\t(%d+)\t(%d+)\t(.*)$")
-  if not kind then return end
-  local loc = { file = vim.fs.joinpath(root, path), lnum = tonumber(row), col = tonumber(col), exact = true }
-  return {
-    text = label .. (desc ~= "" and "  " .. desc or ""), file = loc.file, pos = { loc.lnum, loc.col },
-    dexrs_loc = loc, kind = kind, id = tonumber(id), descriptor = desc,
-  }
-end
-
-function M.members(root, kind, filter)
-  if lsp.get_client(root, 0) then
-    return M.symbols(kind, filter ~= "" and filter or nil)
-  end
-  local win = vim.api.nvim_get_current_win()
-  client.ensure(root, function(s, err)
-    if not s then return util.notify(err, vim.log.levels.ERROR) end
-    if vim.api.nvim_get_current_win() ~= win then return end
-    local args = { "list", "-export", root, "-kind", kind }
-    if filter and filter ~= "" then vim.list_extend(args, { "-filter", filter }) end
-    local title = "Dexrs " .. kind
-    local picker = snacks()
-    if picker then
-      pick(picker, {
-        title = title,
-        finder = function(_, ctx)
-          return require("snacks.picker.source.proc").proc({
-            cmd = s.bin, args = args,
-            transform = function(item) return list_item(root, item.text) or false end,
-          }, ctx)
-        end,
-      })
-      return
-    end
-    local limit = config.options.select_limit
-    vim.list_extend(args, { "-limit", tostring(limit + 1) })
-    local items = {}
-    util.system(vim.list_extend({ s.bin }, args), {
-      stdout = util.lines(function(line)
-        local item = list_item(root, line)
-        if item then items[#items + 1] = item end
-      end),
-    }, function(result)
-      if vim.api.nvim_get_current_win() ~= win then return end
-      if result.code ~= 0 then return util.notify(util.error(result, "could not list " .. kind), vim.log.levels.ERROR) end
-      if #items > limit then
-        vim.ui.input({ prompt = "Filter " .. kind .. ": ", default = filter }, function(query)
-          if query and query ~= "" then
-            if query == filter then
-              util.notify("Too many matches; use a narrower filter", vim.log.levels.WARN)
-            else
-              M.members(root, kind, query)
-            end
-          end
-        end)
-      elseif #items == 0 then
-        util.notify("No matching " .. kind)
+--- Search `resources.arsc` entries via `dexrs/searchResources`.
+---@param query? string
+---@param type_filter? string
+function M.resources(query, type_filter)
+  local function run(q)
+    if q == nil then return end
+    q = vim.trim(q)
+    lsp.request(nil, "dexrs/searchResources", {
+      query = q,
+      typeFilter = (type_filter and type_filter ~= "") and type_filter or nil,
+      limit = 200,
+    }, function(res, err)
+      if err then return util.notify(err, vim.log.levels.ERROR) end
+      local list = res.items or {}
+      if #list == 0 then return util.notify("No matching resources.arsc entries for: " .. q) end
+      local items = {}
+      for _, r in ipairs(list) do
+        local val = (r.value and r.value ~= vim.NIL and r.value ~= "") and (" = " .. tostring(r.value)) or ""
+        local ref = r.qualified or ("@" .. tostring(r.type or "?") .. "/" .. tostring(r.name or "?"))
+        items[#items + 1] = {
+          text = string.format("%s  %s%s", tostring(r.hex or ""), ref, val),
+          hex = r.hex,
+          ref = ref,
+          value = r.value,
+          on_confirm = function(it)
+            local summary = it.hex .. " -> " .. it.ref .. (it.value and it.value ~= vim.NIL and (" = " .. tostring(it.value)) or "")
+            vim.fn.setreg("+", it.hex)
+            util.notify("Copied " .. summary)
+          end,
+        }
+      end
+      local title = string.format("Dexrs resources: %s (%d of %d)", q ~= "" and q or "*", #items, res.total or #items)
+      local picker = snacks()
+      if picker then
+        pick(picker, { title = title, items = items })
       else
-        vim.ui.select(items, { prompt = title, format_item = function(item) return item.text end }, function(item)
-          if item then context.jump(item.dexrs_loc) end
+        vim.ui.select(items, { prompt = title, format_item = function(i) return i.text end }, function(it)
+          if it and it.on_confirm then it.on_confirm(it) end
         end)
       end
     end)
-  end)
+  end
+
+  if query ~= nil and query ~= "" then
+    run(query)
+  else
+    vim.ui.input({ prompt = "Search resources.arsc (name, @type/name, or value; empty = all): " }, run)
+  end
 end
 
-local function location_text(loc)
-  local flag = loc.exact and "" or "[approx] "
-  local kind = loc.kind and "[" .. loc.kind .. "] " or ""
-  return flag .. kind .. (loc.text or "") .. (loc.note and "  (" .. loc.note .. ")" or "")
-end
-
-function M.locations(locs, title, ui, tag)
-  local items = {}
-  for _, loc in ipairs(locs) do
-    if loc.lnum > 0 then
-      items[#items + 1] = {
-        dexrs_loc = loc, file = loc.file, pos = { loc.lnum, loc.col },
-        end_pos = loc.end_lnum and { loc.end_lnum, loc.end_col } or nil,
-        text = vim.fs.basename(loc.file) .. ":" .. loc.lnum .. "  " .. location_text(loc),
-      }
-    end
-  end
-  if #items == 0 then return util.notify("No locations: " .. title) end
-  local picker = (not ui or ui == "picker") and snacks()
-  if picker then
-    return pick(picker, { title = title, items = items, layout = { preset = "ivy" } }, tag)
-  end
-  if not ui then
-    return vim.ui.select(items, { prompt = title, format_item = function(item) return item.text end }, function(item)
-      if item then context.jump(item.dexrs_loc, nil, tag) end
-    end)
-  end
-  local qf = {}
-  for i, item in ipairs(items) do
-    local l = item.dexrs_loc
-    qf[i] = {
-      filename = l.file, lnum = l.lnum, col = l.col + 1, text = location_text(l),
-      end_lnum = l.end_lnum, end_col = l.end_col and l.end_col + 1,
-      user_data = { exact = l.exact, kind = l.kind, note = l.note },
-    }
-  end
-  vim.fn.setqflist({}, " ", { title = title, items = qf })
-  if ui == "trouble" then
-    local ok, trouble = pcall(require, "trouble")
-    if ok then return trouble.open("quickfix") end
-  end
-  vim.cmd.copen()
+function M.members(_, kind, filter)
+  return M.symbols(kind, filter ~= "" and filter or nil)
 end
 
 return M

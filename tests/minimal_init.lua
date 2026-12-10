@@ -10,6 +10,4 @@ end
 require("dexrs").setup({
   dexrs = vim.env.DEXRS or require("dexrs.config").defaults.dexrs,
   picker = vim.env.DEXRS_TEST_SNACKS ~= "1" and "select" or "snacks",
-  progress = false,
-  export = { open = "none" },
 })

@@ -1,22 +1,19 @@
 -- Smali, SSA IR, scratch view overrides (`dexrs/reconfigureBuffer`), and Manifest viewer.
-local config = require("dexrs.config")
 local context = require("dexrs.context")
-local client = require("dexrs.client")
 local lsp = require("dexrs.lsp")
 local util = require("dexrs.util")
-local uv = vim.uv
 local M = {}
-local views, dirs = {}, {}
+local views = {}
 
 function M.stop()
-  dirs, views = {}, {}
+  views = {}
 end
 
 local function warn(err)
   util.notify(err, vim.log.levels.WARN)
 end
 
-local function open_scratch(title, text, ft, line, extra_buf_vars)
+local function open_scratch(title, text, ft, extra_buf_vars)
   local buf = views[title]
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     buf = vim.api.nvim_create_buf(false, true)
@@ -40,7 +37,7 @@ local function open_scratch(title, text, ft, line, extra_buf_vars)
 end
 
 local function show_smali_buf(ctx, key, text, descriptor, line, project_id)
-  local buf = open_scratch(key, text, "smali", line, {
+  local buf = open_scratch(key, text, "smali", {
     dexrs_smali = {
       root = ctx.root,
       path = key,
@@ -53,118 +50,38 @@ local function show_smali_buf(ctx, key, text, descriptor, line, project_id)
   context.jump({ lnum = math.max(1, line or 1) }, buf)
 end
 
---- Toggle source <-> smali using native `dexrs/smali` & `dexrs/fromSmali` when `dexrs lsp` is
---- active, falling back to legacy `dexrs-nav` only for unpaired old exports.
+--- Toggle source <-> smali using native `dexrs/smali` & `dexrs/fromSmali`.
 function M.toggle(ctx)
-  if ctx.lsp or lsp.get_client(ctx.root, ctx.buf) then
-    if ctx.smali then
-      local line_text = vim.api.nvim_get_current_line()
-      lsp.request(ctx.root, "dexrs/fromSmali", {
-        projectId = ctx.smali.project_id,
-        descriptor = ctx.smali.descriptor or ctx.smali.class,
-        line = ctx.request.line,
-        lineText = line_text,
-      }, function(res, err)
-        if err then return warn(err) end
-        if res and res.uri then
-          local file = vim.uri_to_fname(res.uri)
-          local start = (res.range and res.range.start) or { line = 0, character = 0 }
-          context.jump({ file = file, lnum = (start.line or 0) + 1, col = start.character or 0, exact = true })
-        else
-          warn("No source mapping for this smali line")
-        end
-      end, ctx.buf)
-      return
-    end
-
-    lsp.request(ctx.root, "dexrs/smali", {
-      textDocument = { uri = ctx.uri },
-      position = { line = ctx.request.line, character = ctx.request.col },
+  if ctx.smali then
+    local line_text = vim.api.nvim_get_current_line()
+    lsp.request(ctx.root, "dexrs/fromSmali", {
+      projectId = ctx.smali.project_id,
+      descriptor = ctx.smali.descriptor or ctx.smali.class,
+      line = ctx.request.line,
+      lineText = line_text,
     }, function(res, err)
       if err then return warn(err) end
-      if not res or not res.text then return warn("Empty smali response") end
-      local key = "dexrs://smali/" .. (res.descriptor or "class")
-      local lnum = res.highlightLine and (res.highlightLine + 1) or 1
-      show_smali_buf(ctx, key, res.text, res.descriptor or "", lnum, res.projectId)
+      if res and res.uri then
+        local file = vim.uri_to_fname(res.uri)
+        local start = (res.range and res.range.start) or { line = 0, character = 0 }
+        context.jump({ file = file, lnum = (start.line or 0) + 1, col = start.character or 0, exact = true })
+      else
+        warn("No source mapping for this smali line")
+      end
     end, ctx.buf)
     return
   end
 
-  -- Legacy Go `dexrs-nav` fallback for old unpaired exports.
-  local function cache_dir(root, meta)
-    local key = vim.fn.sha256(table.concat({
-      "offsets-v1", meta.report_sha256 or "", meta.input or "", tostring(meta.input_size), tostring(meta.input_mtime),
-    }, "\0")):sub(1, 16)
-    local id = root .. "\0" .. key
-    if dirs[id] then return dirs[id] end
-    local base = vim.fs.joinpath(root, ".dexrs-nvim", "smali")
-    for name, kind in vim.fs.dir(base) do
-      if kind == "directory" and name ~= key then vim.fn.delete(vim.fs.joinpath(base, name), "rf") end
-    end
-    local d = vim.fs.joinpath(base, key)
-    vim.fn.mkdir(d, "p")
-    dirs[id] = d
-    return d
-  end
-
-  local function callback(fn)
-    return function(result, err)
-      if not context.current(ctx) then return end
-      if not result then return warn(err) end
-      fn(result)
-    end
-  end
-
-  if ctx.smali then
-    client.request(ctx.root, { op = "from_smali", smali = ctx.smali.path, line = ctx.request.line }, callback(function(r)
-      if r.note and r.note ~= "" then warn(r.note) end
-      if r.locations and r.locations[1] then context.jump(r.locations[1]) end
-    end))
-    return
-  end
-  client.request(ctx.root, vim.tbl_extend("force", ctx.request, { op = "smali_target" }), callback(function(target)
-    client.ensure(ctx.root, callback(function(s)
-      local d = cache_dir(ctx.root, s.meta)
-      local name = (target.class:match("([^/;]+);$") or "class"):gsub("[^%w_$.-]", "_"):sub(1, 80)
-      local path = vim.fs.joinpath(d, name .. "-" .. vim.fn.sha256(target.class):sub(1, 16) .. ".smali")
-      local function locate(text)
-        if not context.current(ctx) then return end
-        if target.method == nil then return show_smali_buf(ctx, path, text, target.class, 1) end
-        client.request(ctx.root, { op = "smali_locate", method = target.method, cu = target.cu, smali = path }, callback(function(r)
-          if r.note then warn(r.note) end
-          show_smali_buf(ctx, path, text, target.class, r.lnum)
-        end))
-      end
-      if views[path] and vim.api.nvim_buf_is_valid(views[path]) then return locate() end
-      if uv.fs_stat(path) then
-        return uv.fs_open(path, "r", 384, function(open_err, fd)
-          if open_err then return vim.schedule(function() warn(open_err) end) end
-          uv.fs_fstat(fd, function(_, st)
-            uv.fs_read(fd, st and st.size or 0, 0, function(read_err, data)
-              uv.fs_close(fd)
-              vim.schedule(function()
-                if read_err or not data then return warn(read_err or "cannot read " .. path) end
-                locate(data)
-              end)
-            end)
-          end)
-        end)
-      end
-      util.system({ config.options.dexrs, "disasm", "--offsets", "--class", target.class, s.meta.input }, { text = true }, callback(function(r)
-        if r.code ~= 0 then return warn(util.error(r, "disassembly failed")) end
-        uv.fs_open(path, "w", 384, function(open_err, fd)
-          if open_err then return vim.schedule(function() warn(open_err) end) end
-          uv.fs_write(fd, r.stdout, 0, function(write_err, written)
-            uv.fs_close(fd)
-            vim.schedule(function()
-              if write_err or written ~= #r.stdout then return warn(write_err or "short write") end
-              locate(r.stdout)
-            end)
-          end)
-        end)
-      end))
-    end))
-  end))
+  lsp.request(ctx.root, "dexrs/smali", {
+    textDocument = { uri = ctx.uri },
+    position = { line = ctx.request.line, character = ctx.request.col },
+  }, function(res, err)
+    if err then return warn(err) end
+    if not res or not res.text then return warn("Empty smali response") end
+    local key = "dexrs://smali/" .. (res.descriptor or "class")
+    local lnum = res.highlightLine and (res.highlightLine + 1) or 1
+    show_smali_buf(ctx, key, res.text, res.descriptor or "", lnum, res.projectId)
+  end, ctx.buf)
 end
 
 --- Show lifted SSA IR for the method at cursor (`dexrs/ir`).
@@ -229,6 +146,10 @@ function M.show_manifest(ctx)
     if not m or m == vim.NIL then
       return util.notify("No binary AndroidManifest.xml in this project (bare DEX?)", vim.log.levels.INFO)
     end
+    local nsc = res and res.networkSecurityConfigResource
+    local nsc_extra = (nsc and nsc ~= vim.NIL)
+      and string.format(" -> %s (%s)", nsc.qualified or "", nsc.value or "")
+      or ""
     local lines = {
       "# AndroidManifest.xml (decoded by dexrs)",
       "",
@@ -239,11 +160,7 @@ function M.show_manifest(ctx)
       "Debuggable:         " .. tostring(m.debuggable),
       "Allow Backup:       " .. tostring(m.allow_backup),
       "Cleartext Traffic:  " .. tostring(m.uses_cleartext_traffic),
-      "Net Security Cfg:   " .. tostring(m.network_security_config or "none") .. (
-        (res and res.networkSecurityConfigResource and res.networkSecurityConfigResource ~= vim.NIL)
-          and string.format(" -> %s (%s)", res.networkSecurityConfigResource.qualified or "", res.networkSecurityConfigResource.value or "")
-          or ""
-      ),
+      "Net Security Cfg:   " .. tostring(m.network_security_config or "none") .. nsc_extra,
       "Resources (arsc):   " .. tostring((res and res.resourceCount) or 0) .. " entries",
       "",
     }

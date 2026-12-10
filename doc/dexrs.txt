@@ -1,131 +1,62 @@
-*dexrs.txt*              Navigate a dex-rs export
+*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.2.0+)
 
-Install and usage                                            *dexrs*
+==============================================================================
+CONTENTS                                                      *dexrs-contents*
 
-Requires Neovim 0.13 and either Go 1.27 or a prebuilt dexrs-nav. The helper
-builds asynchronously on first use if bin/dexrs-nav is missing. Configure
-with >lua
-    require('dexrs').setup({})
-<
-or a lazy.nvim spec: >lua
-    { dir = '/opt/github/dexrs.nvim', main = 'dexrs', opts = {} },
-<
-Open a .java or .kt file with a sidecar map. Its nearest ancestor with
-report.json is the export root. Mapped buffers are read-only by default.
-Exports created with `dexrs export --nav` (default in `:Dexrs export`) write
-`nav.jsonl` beside `report.json`, providing exact identifier-range definitions,
-references (zero [approx] hits), descriptors, per-method tiers, rename
-provenance, and string-decrypt fold records immediately without `:Dexrs input`.
-Associate the original APK or DEX with `:Dexrs input` for smali views
-(`dexrs disasm --offsets`), `implementations`, `references-supers`, or legacy
-exports without `nav.jsonl`.
+  1. Overview ................................................. |dexrs|
+  2. Commands ................................................. |dexrs-commands|
+  3. Configuration ............................................ |dexrs-config|
 
-Commands                                                    *dexrs-commands*
+==============================================================================
+1. OVERVIEW                                                            *dexrs*
 
-Command: :Dexrs {subcommand} [arguments]. Escape spaces in paths with \ .
-Keys below are buffer-local. <leader>d is the configurable prefix.
+dexrs.nvim is a zero-build Lua frontend for `dexrs lsp` (Neovim 0.11+). It
+opens `.apk` and `.dex` files and unpacked APK directories on demand with no
+batch export, exposing native LSP 3.17 navigation plus reverse-engineering
+pickers (packages, presets, strings, constants, calls, call paths,
+resources.arsc, AndroidManifest.xml, Smali, SSA IR, scratch view overrides,
+persisted comments, and mapping import/export).
 
-    definition          <leader>dd, gd   Jump to declaration (CTRL-T or CTRL-O back).
-    references [ui]     <leader>dr, gr   Find callers, field and type uses.
-    references-supers [ui]
-                        <leader>dR       Include calls via super declarations.
-    implementations [ui]
-                        <leader>dI       Overrides and subtypes.
-    info                <leader>di, K    Descriptor, fallback and deobf info.
-    smali               <leader>ds       Toggle source and class disassembly.
-    classes [filter]    <leader>dc       Pick a class.
-    methods [filter]    <leader>dm       Pick a method.
-    fields [filter]     <leader>df       Pick a field.
-    fallbacks [ui]      <leader>dF       Browse tier 3/4 fallback methods.
-    dashboard           <leader>do       Open the live export dashboard.
-    open [path]                          Open an APK, DEX, unpacked APK dir, or export.
-    where               <leader>dw       Echo unit and enclosing member.
-    export [in [out]]   <leader>de       Export an APK, DEX, or unpacked APK dir.
-    input [path]                         Set the original APK, DEX, or unpacked dir.
-    reindex             <leader>dx       Force a cache rebuild.
-    status                               Show index, LSP and artifact status.
+==============================================================================
+2. COMMANDS                                                   *dexrs-commands*
 
-`:Dexrs` alone opens this section. `[ui]` is `picker`, `quickfix` or `trouble`.
-Snack's picker is optional. References fall back to quickfix without it;
-declaration pickers fall back to |vim.ui.select()|. Big lists prompt for a
-substring filter in the select fallback. `filter` matches names/descriptors.
-Use `require('dexrs').statusline` as a Lua statusline component.
+                                                                      *:Dexrs*
+:Dexrs open [path] [kotlin|java]   Open APK/DEX/dir live in `dexrs lsp`.
+:Dexrs packages [prefix]           Browse package tree & toggle filters.
+:Dexrs presets                     Toggle built-in package filter presets.
+:Dexrs exclude [pkg]               Exclude a package prefix.
+:Dexrs classes [query]             Pick classes (`workspace/symbol`).
+:Dexrs methods [query]             Pick methods (`workspace/symbol`).
+:Dexrs fields [query]              Pick fields (`workspace/symbol`).
+:Dexrs strings [query]             Search strings (`re:`/`glob:`/`exact:`).
+:Dexrs constants [query]           Search numeric/hex/float/byte constants.
+:Dexrs calls [class] [method]      Find call sites (defined + framework APIs).
+:Dexrs path [from] [to]            Find shortest call paths.
+:Dexrs resources [query]           Search `resources.arsc` entries.
+:Dexrs manifest                    View decoded binary `AndroidManifest.xml`.
+:Dexrs smali                       Toggle source <-> Smali at cursor.
+:Dexrs ir                          Show lifted SSA IR for method at cursor.
+:Dexrs view [mode]                 Scratch split (`java`|`kotlin`|`raw`|
+                                   `rename-short`|`compose-plain`).
+:Dexrs comment [text]              Set or clear persisted analyst comment.
+:Dexrs import-mappings [file]      Import ProGuard / Tiny v2 / JOBF mappings.
+:Dexrs export-mappings [fmt] [out] Export renames (`proguard`|`tiny2`|`jobf`).
+:Dexrs fallbacks [cached|all]      Browse fallback/hollowed methods.
+:Dexrs reload                      Reload project and sync sidecar edits.
+:Dexrs status                      Show active project status.
 
-Export                                                        *dexrs-export*
+==============================================================================
+3. CONFIGURATION                                                *dexrs-config*
 
-`:Dexrs export` prompts for missing paths. Choose an empty or new directory.
-With both paths supplied you can also pass `--target java|kotlin`,
-`--nav`/`--no-nav`, `--rename-short`, `--verify off|report|enforce`,
-`--compose-plain`, `--kotlin-lib JAR`, `--no-tidy`, `--plugins ID,ID`, and
-`-P PLUGIN.KEY=VALUE`. For example: >vim
-    Dexrs export app.apk out --target kotlin --plugins string-decrypt,smart-naming -P string-decrypt.min-sdk=21
-<
-By default it enables `--nav`, `--progress=json`, every plugin the CLI lists
-(`export.plugins = 'all'`), and for string-decrypt sets
-`string-decrypt.min-sdk` from an APK's minSdkVersion (`aapt2 dump badging`)
-unless an option gives it. It runs one export at a time; `export.threads`
-sets `--threads`.
+Call `require("dexrs").setup({ ... })`. Defaults live in `lua/dexrs/config.lua`:
+  - `dexrs`         Path to `dexrs` binary (default `"dexrs"`).
+  - `readonly`      Keep decompiled buffers read-only (default `true`).
+  - `lsp`           `{ enabled, socket = "auto", target = "kotlin",
+                       dexrs_reload, inlay_hints, code_lens, diagnostics }`.
+  - `prefix`        Buffer-local keymap prefix (default `"<leader>d"`).
+  - `keys`          Per-command suffix map under `prefix`.
+  - `picker`        `"snacks"`, `"select"`, or `nil` (auto).
+  - `open_binary`   `"ask"` | `"lsp"` | `"off"` for `*.apk` / `*.dex`.
+  - `open_dir`      `"open"` | `"ask"` | `"notify"` | `"off"`.
 
-Opening a .dex or .apk file (`nvim app.apk`, `:e`) asks whether to decompile
-it. The export goes to `<file>.dexrs/` beside it and is reused while it is
-newer than the file. See `open_binary` and `open_suffix`.
-It streams real plan/export progress via `--progress=json`, then indexes and
-opens the class picker.
-
-Options                                                       *dexrs-options*
-
-Pass these to setup() or in the lazy.nvim spec's `opts`:
-
-    dexrs            '/opt/github/dex-rs/target-user/release/dexrs'
-    nav              nil (auto-build and use bin/dexrs-nav)
-    readonly         true (also sets nomodifiable)
-    prefix           '<leader>d' (false disables prefix maps)
-    keys             per-action suffixes, defaults above; false disables
-                     a key. Use underscores in references_supers.
-    lsp_keys         { definition = 'gd', references = 'gr', info = 'K' }
-                     (false disables all LSP-style maps)
-    references_ui    'picker' ('quickfix' or 'trouble' also accepted)
-    picker           nil (prefer Snacks); use 'select' to force vim.ui.select
-    select_limit     1000 (maximum matches offered in vim.ui.select)
-    progress         true (show progress messages)
-    export.threads   0 (0 = dexrs CLI default, one per core)
-    export.target    nil (nil/'java' default, or 'kotlin')
-    export.nav       true (pass --nav to emit nav.jsonl)
-    export.progress_json true (pass --progress=json for live progress)
-    lsp.enabled      true (register native Neovim LSP `dexrs-nav lsp`)
-    lsp.inlay_hints  true (show rename provenance and fallback tier hints)
-    lsp.code_lens    true (show reference and override counts)
-    lsp.diagnostics  true (publish fallback diagnostics on open buffers)
-    export.dashboard true (show the live decompilation dashboard during exports)
-    open_binary      'ask' (opening .dex/.apk; 'export' always, 'off' never)
-    open_dir         'notify' (starting in an unpacked APK / export dir: 'open', 'ask', 'notify', 'off')
-    open_suffix      '.dexrs' (export directory beside the opened file)
-    export.plugins   'all' (every plugin the CLI lists; or a list of IDs)
-    export.options   {} (map of 'plugin.option' to value)
-    export.min_sdk   'auto' (APK minSdkVersion via aapt2; a number; false)
-    export.min_sdk_fallback  nil (min-sdk for DEX input or unknown)
-    export.args      {} (extra dexrs export argv entries)
-    export.open      'classes' ('dir' edits the export directory, 'none' does
-                     not open anything)
-
-Cache and accuracy                                            *dexrs-cache*
-
-The helper starts per export and caches the index under .dexrs-nvim/ beside
-report.json. It checks report size, mtime and hash plus the input path, size
-and mtime. Reindex after changing a map without changing the report. Opened
-smali is cached in .dexrs-nvim/smali/<key>/ and reused across sessions until
-the report or input changes. Remove .dexrs-nvim/ when not in use to clear the
-cache and the input association.
-
-Definitions use map IDs or the DEX operand for expression provenance. The
-name fallback runs only where the map data does not identify the name (no
-span, an instruction that references nothing, or a name the declaration's
-descriptor does not give); it is labelled heuristic and says why. Results describe
-static declarations, not runtime dispatch. A matching reference site reports
-its half-open source-map expression range, not an identifier range. Missing
-provenance may lead to an [approx] location. Signature uses point to the
-declaration. Framework sources, reflection, and folded code are not fully
-covered. Smali is a read-only view; missing source spans may land at an
-adjacent expression or declaration. See README.md for more details.
-
-vim:tw=78:ts=8:noet:ft=help:norl:
+vim:tw=78:ts=8:ft=help:norl:
