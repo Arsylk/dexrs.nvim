@@ -139,7 +139,74 @@ func fileStamp(p string) (int64, int64) {
 	if err != nil {
 		return -1, -1
 	}
+	if st.IsDir() {
+		dexFiles, err := dex.FindDirDexFiles(p)
+		if err == nil && len(dexFiles) > 0 {
+			var total int64
+			var maxMtime int64
+			for _, df := range dexFiles {
+				if dst, derr := os.Stat(df); derr == nil {
+					total += dst.Size()
+					if mt := dst.ModTime().UnixNano(); mt > maxMtime {
+						maxMtime = mt
+					}
+				}
+			}
+			return total, maxMtime
+		}
+		if base := filepath.Join(p, "base.apk"); true {
+			if bst, berr := os.Stat(base); berr == nil {
+				return bst.Size(), bst.ModTime().UnixNano()
+			}
+		}
+	}
 	return st.Size(), st.ModTime().UnixNano()
+}
+
+// AutoDiscoverInput looks for an obvious associated APK/DEX or unpacked APK directory
+// when .dexrs-nvim/input has not been recorded yet.
+func AutoDiscoverInput(root string) string {
+	// 1. Packed artifact created from an unpacked APK directory.
+	packed := filepath.Join(root, Dir, "source.apk")
+	if st, err := os.Stat(packed); err == nil && st.Mode().IsRegular() {
+		return packed
+	}
+	// 2. Sibling artifact when export dir is named <artifact>.dexrs.
+	cleanRoot := filepath.Clean(root)
+	if strings.HasSuffix(cleanRoot, ".dexrs") {
+		cand := strings.TrimSuffix(cleanRoot, ".dexrs")
+		if st, err := os.Stat(cand); err == nil {
+			if st.Mode().IsRegular() {
+				return cand
+			}
+			if st.IsDir() {
+				if dfs, err := dex.FindDirDexFiles(cand); err == nil && len(dfs) > 0 {
+					return cand
+				}
+				if base := filepath.Join(cand, "base.apk"); func() bool {
+					bst, berr := os.Stat(base)
+					return berr == nil && bst.Mode().IsRegular()
+				}() {
+					return base
+				}
+			}
+		}
+	}
+	// 3. Export placed directly inside an unpacked APK dir (e.g., <unpacked>/.dexrs or <unpacked>/dexrs).
+	base := filepath.Base(cleanRoot)
+	if base == ".dexrs" || base == "dexrs" || base == ".dexrs-out" {
+		parent := filepath.Dir(cleanRoot)
+		if dfs, err := dex.FindDirDexFiles(parent); err == nil && len(dfs) > 0 {
+			return parent
+		}
+		if baseApk := filepath.Join(parent, "base.apk"); func() bool {
+			bst, berr := os.Stat(baseApk)
+			return berr == nil && bst.Mode().IsRegular()
+		}() {
+			return baseApk
+		}
+	}
+	return ""
 }
 
 func sha(p string) string {
@@ -577,6 +644,9 @@ func Open(root, input string, force bool, progress Progress) (*Index, bool, erro
 		if m, err := ReadMeta(root); err == nil {
 			input = m.Input
 		}
+	}
+	if input == "" {
+		input = AutoDiscoverInput(root)
 	}
 	if input != "" {
 		if abs, err := filepath.Abs(input); err == nil {

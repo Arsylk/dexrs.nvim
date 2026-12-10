@@ -1,6 +1,6 @@
 # dexrs.nvim
 
-Navigate the output of `dexrs export` without a Java project or language server. Jump across DEX files, find callers and field accesses, browse declarations, and switch between generated source and smali.
+Full-featured Neovim 0.13 integration and native LSP server (`dexrs-nav lsp`) for `dexrs export` source trees and unpacked APK directories. Jump across DEX files, inspect callers, call/type hierarchies, inlay hints, code lenses, fallback diagnostics, switch between generated Java/Kotlin and smali, and monitor exports on a live decompilation dashboard.
 
 ## Install
 
@@ -37,11 +37,14 @@ You can also `:cd` to the export to use the pickers without opening a source fil
 | `classes [filter]` | `<leader>dc` | Browse printed classes. |
 | `methods [filter]` | `<leader>dm` | Browse printed methods. |
 | `fields [filter]` | `<leader>df` | Browse printed fields. |
+| `fallbacks [picker\|quickfix\|trouble]` | `<leader>dF` | Browse tier 3/4 fallback methods. |
+| `dashboard` | `<leader>do` | Open the live decompilation & export dashboard. |
+| `open [path]` | | Smart-open a `.apk`, `.dex`, unpacked APK directory (`classes*.dex` / `base.apk`), or existing dex-rs export. |
 | `where` | `<leader>dw` | Show the unit and enclosing member. |
-| `export [input [dir]] [--target java\|kotlin] [--nav\|--no-nav] [--plugins ID,...] [-P KEY=VALUE] ...` | `<leader>de` | Export an APK or DEX with `--nav` and `--progress=json` by default. Prompts for missing paths. |
-| `input [path]` | | Associate the original APK or DEX. |
+| `export [input [dir]] [--target java\|kotlin] [--nav\|--no-nav] [--plugins ID,...] [-P KEY=VALUE] ...` | `<leader>de` | Export an APK, DEX, or unpacked APK directory with `--nav` and `--progress=json` by default. |
+| `input [path]` | | Associate the original APK, DEX, or unpacked directory. |
 | `reindex` | `<leader>dx` | Force a rebuild. |
-| `status` | | Show the export root, index counts and input. |
+| `status` | | Show the export root, index counts, LSP state, and input. |
 | *(no subcommand)* | | Open command help. |
 
 Maps are buffer-local. Subcommands, file arguments and reference views complete with `<Tab>`. Escape spaces in Ex paths as `\ `. If an LSP server attaches later, the plugin restores `gd`, `gr`, and `K` only in export buffers; ordinary Java buffers keep their LSP mappings. For a statusline plugin, use `require("dexrs").statusline` as a component. It reads the cached outline without making a request on each redraw.

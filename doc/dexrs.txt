@@ -36,11 +36,14 @@ Keys below are buffer-local. <leader>d is the configurable prefix.
     classes [filter]    <leader>dc       Pick a class.
     methods [filter]    <leader>dm       Pick a method.
     fields [filter]     <leader>df       Pick a field.
+    fallbacks [ui]      <leader>dF       Browse tier 3/4 fallback methods.
+    dashboard           <leader>do       Open the live export dashboard.
+    open [path]                          Open an APK, DEX, unpacked APK dir, or export.
     where               <leader>dw       Echo unit and enclosing member.
-    export [in [out]]   <leader>de       Export an APK or DEX.
-    input [path]                         Set the original APK or DEX.
+    export [in [out]]   <leader>de       Export an APK, DEX, or unpacked APK dir.
+    input [path]                         Set the original APK, DEX, or unpacked dir.
     reindex             <leader>dx       Force a cache rebuild.
-    status                               Show index and artifact status.
+    status                               Show index, LSP and artifact status.
 
 `:Dexrs` alone opens this section. `[ui]` is `picker`, `quickfix` or `trouble`.
 Snack's picker is optional. References fall back to quickfix without it;
@@ -89,7 +92,13 @@ Pass these to setup() or in the lazy.nvim spec's `opts`:
     export.target    nil (nil/'java' default, or 'kotlin')
     export.nav       true (pass --nav to emit nav.jsonl)
     export.progress_json true (pass --progress=json for live progress)
+    lsp.enabled      true (register native Neovim LSP `dexrs-nav lsp`)
+    lsp.inlay_hints  true (show rename provenance and fallback tier hints)
+    lsp.code_lens    true (show reference and override counts)
+    lsp.diagnostics  true (publish fallback diagnostics on open buffers)
+    export.dashboard true (show the live decompilation dashboard during exports)
     open_binary      'ask' (opening .dex/.apk; 'export' always, 'off' never)
+    open_dir         'notify' (starting in an unpacked APK / export dir: 'open', 'ask', 'notify', 'off')
     open_suffix      '.dexrs' (export directory beside the opened file)
     export.plugins   'all' (every plugin the CLI lists; or a list of IDs)
     export.options   {} (map of 'plugin.option' to value)

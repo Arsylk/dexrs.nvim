@@ -12,19 +12,24 @@ import (
 	"strings"
 	"time"
 
+	"dexrsnav/internal/dex"
 	"dexrsnav/internal/index"
+	"dexrsnav/internal/lsp"
 	"dexrsnav/internal/server"
 )
 
 const usage = `usage: dexrs-nav <command> [options]
 
 commands:
-  index  -export DIR [-input APK] [-force]   build (or refresh) the index of an export
-  check  -export DIR [-exprs]                validate the maps against the program tables
-  serve  -export DIR [-input APK] [-force]   answer JSON-line requests on stdin
-  list   -export DIR -kind classes|methods|fields [-filter TEXT] [-limit N]
-                                             stream a cached picker list
-  query  -export DIR '<json request>'        run one request and print the response
+  index   -export DIR [-input APK] [-force]   build (or refresh) the index of an export
+  check   -export DIR [-exprs]                validate the maps against the program tables
+  serve   -export DIR [-input APK] [-force]   answer JSON-line requests on stdin
+  lsp     [-export DIR] [-input APK] [-force] run the LSP 3.17 language server on stdio
+  list    -export DIR -kind classes|methods|fields [-filter TEXT] [-limit N]
+                                              stream a cached picker list
+  query   -export DIR '<json request>'        run one request and print the response
+  pack    -dir DIR -out FILE                  pack an unpacked APK dir's classes*.dex into a store-mode APK
+  inspect -path PATH                          print JSON metadata for a DEX, APK, or unpacked APK dir
 `
 
 func main() {
@@ -41,9 +46,45 @@ func main() {
 	kind := fs.String("kind", "", "list: classes, methods, or fields")
 	filter := fs.String("filter", "", "list: case-insensitive substring of name or descriptor")
 	limit := fs.Int("limit", 0, "list: maximum number of matches (0 = no limit)")
+	dir := fs.String("dir", "", "pack: unpacked APK directory containing classes*.dex")
+	out := fs.String("out", "", "pack: output .apk/.zip file path")
+	inspectPath := fs.String("path", "", "inspect: DEX, APK, or unpacked APK directory")
 	fs.Parse(os.Args[2:])
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		fmt.Print(usage)
+		return
+	}
+	switch cmd {
+	case "lsp":
+		if err := lsp.Serve(lsp.Options{Export: *export, Input: *input, Force: *force}, os.Stdin, os.Stdout); err != nil {
+			fail(err)
+		}
+		return
+	case "pack":
+		if *dir == "" || *out == "" {
+			fmt.Fprintln(os.Stderr, "dexrs-nav: pack requires -dir and -out")
+			os.Exit(2)
+		}
+		res, err := dex.PackDir(*dir, *out)
+		if err != nil {
+			fail(err)
+		}
+		json.NewEncoder(os.Stdout).Encode(res)
+		return
+	case "inspect":
+		p := *inspectPath
+		if p == "" && fs.NArg() > 0 {
+			p = fs.Arg(0)
+		}
+		if p == "" {
+			fmt.Fprintln(os.Stderr, "dexrs-nav: inspect requires -path")
+			os.Exit(2)
+		}
+		info, err := dex.InspectArtifact(p)
+		if err != nil {
+			fail(err)
+		}
+		json.NewEncoder(os.Stdout).Encode(info)
 		return
 	}
 	if *export == "" {

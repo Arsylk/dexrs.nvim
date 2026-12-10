@@ -1,34 +1,18 @@
+local dir = require("dexrs.dir")
 local util = require("dexrs.util")
 local M = {}
 
-local exports = {} ---@type table<string, boolean>
-
---- Whether dir holds a report.json that dex-rs wrote (its "tool" is "dex-rs ...").
-local function is_export(dir)
-  local known = exports[dir]
-  if known ~= nil then return known end
-  local ok = false
-  local fd = vim.uv.fs_open(vim.fs.joinpath(dir, "report.json"), "r", 420)
-  if fd then
-    local head = vim.uv.fs_read(fd, 512, 0) or ""
-    vim.uv.fs_close(fd)
-    ok = head:find('"tool"%s*:%s*"dex%-rs') ~= nil
-  end
-  -- Only remember positive answers, so an export written later is found.
-  if ok then exports[dir] = true end
-  return ok
+--- Matches a dexrs v0.2.0 on-demand cache view: `<cache>/v1/projects/<16-hex>/src/...`
+---@param path? string
+---@return string?
+function M.cache_project_root(path)
+  if not path or path == "" then return nil end
+  local abs = util.absolute(path)
+  return abs:match("^(.-/v1/projects/%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x)/src/")
 end
 
 function M.root(path)
-  local dir = vim.fs.dirname(util.absolute(path))
-  while dir do
-    if is_export(dir) then
-      return dir
-    end
-    local parent = vim.fs.dirname(dir)
-    if parent == dir then break end
-    dir = parent
-  end
+  return M.cache_project_root(path) or dir.find_export_root(path)
 end
 
 function M.source(buf)
@@ -37,8 +21,16 @@ function M.source(buf)
     return
   end
   local file = util.absolute(name)
+  local cache_root = M.cache_project_root(file)
+  if cache_root then
+    return cache_root, file
+  end
   if vim.uv.fs_stat(file .. ".map") then
-    return M.root(file), file
+    return dir.find_export_root(file), file
+  end
+  local export_root = dir.find_export_root(file)
+  if export_root then
+    return export_root, file
   end
 end
 
@@ -46,11 +38,23 @@ function M.context()
   local buf = vim.api.nvim_get_current_buf()
   local root, file = M.source(buf)
   local smali = vim.b[buf].dexrs_smali
+  local dash = vim.b[buf].dexrs_dashboard
+  local lsp_client = require("dexrs.lsp").get_client(root, buf)
   if smali then
     root = smali.root
+  elseif dash and dash.root then
+    root = dash.root
   elseif not root then
-    local cwd = util.absolute(vim.fn.getcwd())
-    root = M.root(vim.fs.joinpath(cwd, "_"))
+    if lsp_client and lsp_client.root_dir and lsp_client.root_dir ~= "" then
+      root = lsp_client.root_dir
+    else
+      local cur = dir.current_dir(buf)
+      root = M.cache_project_root(cur) or dir.find_export_root(cur)
+      if not root then
+        local child = dir.find_child_export(cur)
+        if child then root = child end
+      end
+    end
   end
   local win = vim.api.nvim_get_current_win()
   local pos = vim.api.nvim_win_get_cursor(win)
@@ -58,7 +62,9 @@ function M.context()
   local left, right = line:sub(1, pos[2]), line:sub(pos[2] + 1)
   local word = (left:match("[%w_$\128-\255]+$") or "") .. (right:match("^[%w_$\128-\255]+") or "")
   return {
-    buf = buf, win = win, root = root, file = file, smali = smali,
+    buf = buf, win = win, root = root, file = file, smali = smali, dashboard = dash,
+    lsp = lsp_client,
+    uri = file and vim.uri_from_fname(file) or vim.uri_from_bufnr(buf),
     tick = vim.api.nvim_buf_get_changedtick(buf), pos = pos,
     request = { file = file, line = pos[1] - 1, col = pos[2], word = word },
   }
@@ -80,7 +86,6 @@ function M.jump(loc, buf, tag)
     from[1] = vim.api.nvim_get_current_buf()
     vim.fn.settagstack(win, { items = { { tagname = tag, from = from } } }, "t")
   end
-  -- A normal jump so CTRL-O returns to the caller, including across buffers.
   vim.cmd.normal({ args = { "m'" }, bang = true })
   if buf then
     vim.api.nvim_set_current_buf(buf)

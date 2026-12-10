@@ -48,6 +48,8 @@ local function executable(cb)
   end)
 end
 
+M.ensure_binary = executable
+
 local function stamp(path)
   local st = vim.uv.fs_stat(path)
   return st and table.concat({ st.ino, st.size, st.mtime.sec, st.mtime.nsec, st.ctime.sec, st.ctime.nsec }, ":") or "-"
@@ -104,6 +106,9 @@ local function receive(s, line)
     s.index_progress = s.index_progress or util.progress("dexrs index")
     s.index_progress("Indexing: " .. msg.phase, "running",
       (msg.phase == "maps" or msg.phase == "nav") and msg.total > 0 and math.floor(100 * msg.done / msg.total) or nil)
+    if s.on_progress then
+      pcall(s.on_progress, msg)
+    end
   elseif msg.event == "error" then
     s.error = msg.error
   elseif s.pending[msg.id] then
@@ -128,7 +133,7 @@ function M.ensure(root, cb, opts)
   local s = sessions[root]
   if s then
     if not s.meta then
-      if opts.force or opts.input then
+      if opts.force or (opts.input and opts.input ~= s.input) then
         cb(nil, "the index is starting; retry once it is ready")
       else
         table.insert(s.waiters, cb)
@@ -136,13 +141,13 @@ function M.ensure(root, cb, opts)
       return
     end
     local input = s.meta.input ~= "" and s.meta.input or nil
-    if not opts.force and not opts.input and s.fingerprint == fingerprint(root, input) then
+    if not opts.force and (not opts.input or opts.input == input) and s.fingerprint == fingerprint(root, input) then
       cb(s)
       return
     end
     retire(s)
   end
-  s = { root = root, waiters = { cb }, pending = {}, id = 0 }
+  s = { root = root, input = opts.input, waiters = { cb }, pending = {}, id = 0, on_progress = opts.on_progress }
   sessions[root] = s
   executable(function(bin, err)
     if sessions[root] ~= s then
@@ -171,7 +176,31 @@ function M.ensure(root, cb, opts)
   end)
 end
 
+local lsp_methods = {
+  status = "dexrs/status",
+  outline = "dexrs/outline",
+  info = "dexrs/info",
+  smali_target = "dexrs/smaliTarget",
+  smali_locate = "dexrs/smaliLocate",
+  from_smali = "dexrs/fromSmali",
+  fallbacks = "dexrs/fallbacks",
+  report = "dexrs/report",
+}
+
 function M.request(root, req, cb, opts)
+  -- Prefer the attached `dexrs` LSP client when available so one process serves everything.
+  if (not opts or (not opts.force and not opts.input)) and not sessions[root] then
+    local lsp_method = lsp_methods[req.op]
+    if req.op == "references" and req.include_supers then
+      lsp_method = "dexrs/referencesSupers"
+    end
+    if lsp_method then
+      local ok_lsp, lsp = pcall(require, "dexrs.lsp")
+      if ok_lsp and lsp.request(root, lsp_method, req, cb) then
+        return
+      end
+    end
+  end
   M.ensure(root, function(s, err)
     if not s then
       cb(nil, err)

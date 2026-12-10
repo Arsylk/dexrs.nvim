@@ -374,3 +374,119 @@ func (t *Text) LineByte(l int) int {
 	}
 	return int(t.lineByte[l])
 }
+
+// PosUTF16 converts a UTF-16 file offset to a 0-based line and 0-based UTF-16 character column.
+func (t *Text) PosUTF16(off uint32) (int, int) {
+	l := sort.Search(len(t.lineUTF16), func(i int) bool { return t.lineUTF16[i] > off }) - 1
+	if l < 0 {
+		l = 0
+	}
+	rem := int(off - t.lineUTF16[l])
+	maxCol := t.lineUTF16Len(l)
+	if rem > maxCol {
+		rem = maxCol
+	}
+	return l, rem
+}
+
+func (t *Text) lineUTF16Len(l int) int {
+	if l < 0 || l >= len(t.lineUTF16) {
+		return 0
+	}
+	if l+1 < len(t.lineUTF16) {
+		// exclude trailing '\n' (and '\r' if present)
+		n := int(t.lineUTF16[l+1] - t.lineUTF16[l])
+		if n > 0 {
+			n--
+		}
+		if n > 0 && int(t.lineByte[l+1]) >= 2 && t.Src[t.lineByte[l+1]-2] == '\r' {
+			n--
+		}
+		return n
+	}
+	// last line
+	s := t.Line(l)
+	if t.asciiLines[l] {
+		return len(s)
+	}
+	u := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			u += 2
+		} else {
+			u++
+		}
+	}
+	return u
+}
+
+// OffsetUTF16 converts a 0-based line and 0-based UTF-16 character column to a UTF-16 file offset.
+func (t *Text) OffsetUTF16(line, char int) uint32 {
+	if line < 0 {
+		line = 0
+	}
+	if line >= len(t.lineUTF16) {
+		return t.ByteOffset(len(t.Src))
+	}
+	if char < 0 {
+		char = 0
+	}
+	maxCol := t.lineUTF16Len(line)
+	if char > maxCol {
+		char = maxCol
+	}
+	return t.lineUTF16[line] + uint32(char)
+}
+
+// WordAtUTF16 returns the identifier surrounding (line, utf16Char), plus its UTF-16 column range [startChar, endChar).
+func (t *Text) WordAtUTF16(line, char int) (string, int, int) {
+	s := t.Line(line)
+	if s == "" {
+		return "", char, char
+	}
+	// Find byte index corresponding to utf16 char.
+	b := 0
+	u := 0
+	for b < len(s) && u < char {
+		r, n := utf8.DecodeRuneInString(s[b:])
+		if r >= 0x10000 {
+			u += 2
+		} else {
+			u++
+		}
+		b += n
+	}
+	isW := func(r rune) bool { return r == '_' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r) }
+	start := b
+	for start > 0 {
+		r, n := utf8.DecodeLastRuneInString(s[:start])
+		if !isW(r) {
+			break
+		}
+		start -= n
+	}
+	end := b
+	for end < len(s) {
+		r, n := utf8.DecodeRuneInString(s[end:])
+		if !isW(r) {
+			break
+		}
+		end += n
+	}
+	// Convert start/end byte offsets on this line to UTF-16 columns.
+	toU16 := func(bytePos int) int {
+		if t.asciiLines[line] {
+			return bytePos
+		}
+		c := 0
+		for _, r := range s[:bytePos] {
+			if r >= 0x10000 {
+				c += 2
+			} else {
+				c++
+			}
+		}
+		return c
+	}
+	return s[start:end], toU16(start), toU16(end)
+}

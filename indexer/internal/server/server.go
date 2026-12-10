@@ -169,6 +169,10 @@ func (s *Server) Handle(line []byte) (resp Response) {
 		res, err = s.smaliLocate(&req)
 	case "from_smali":
 		res, err = s.fromSmali(&req)
+	case "fallbacks":
+		res = s.fallbacksOp()
+	case "report":
+		res = s.report
 	default:
 		err = fmt.Errorf("unknown op %q", req.Op)
 	}

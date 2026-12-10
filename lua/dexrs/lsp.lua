@@ -1,0 +1,349 @@
+-- Native Neovim LSP integration for `dexrs lsp` (v0.2.0+, Phase 5).
+local config = require("dexrs.config")
+local dir = require("dexrs.dir")
+local util = require("dexrs.util")
+local M = {}
+
+local configured = false
+
+--- Resolve the `dexrs` executable path.
+---@return string
+function M.dexrs_bin()
+  local configured_bin = config.options.dexrs
+  if configured_bin and configured_bin ~= "" and vim.fn.executable(configured_bin) == 1 then
+    return configured_bin
+  end
+  if vim.fn.executable("/opt/github/.bin/dexrs") == 1 then
+    return "/opt/github/.bin/dexrs"
+  end
+  return "dexrs"
+end
+
+--- Detect a running `dexrs serve` LSP Unix socket when `lsp.socket` is `"auto"` or a path.
+---@return string?
+function M.lsp_socket()
+  local opt = config.options.lsp and config.options.lsp.socket
+  if opt == false then return nil end
+  local sock
+  if type(opt) == "string" and opt ~= "" and opt ~= "auto" then
+    sock = opt
+  else
+    local runtime = vim.env.XDG_RUNTIME_DIR
+    if runtime and runtime ~= "" then
+      sock = vim.fs.joinpath(runtime, "dexrs", "lsp.sock")
+    end
+  end
+  if not sock then return nil end
+  local st = vim.uv.fs_stat(sock)
+  if st and st.type == "socket" then
+    return sock
+  end
+  return nil
+end
+
+--- Classify a path as a dexrs on-demand cache view, export dir, or unpacked APK dir.
+---@param path? string
+---@return string? root, ('cache'|'export'|'unpacked')? kind
+function M.find_root(path)
+  if not path or path == "" then return nil, nil end
+  local abs = util.absolute(path)
+
+  local cache_proj = abs:match("^(.-/v1/projects/%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x)/src/")
+  if cache_proj then
+    return cache_proj, "cache"
+  end
+
+  local export_root = dir.find_export_root(abs)
+  if export_root then
+    return export_root, "export"
+  end
+
+  local st = vim.uv.fs_stat(abs)
+  local cur = (st and st.type == "directory") and abs or vim.fs.dirname(abs)
+  while cur do
+    if vim.uv.fs_stat(vim.fs.joinpath(cur, "classes.dex")) or vim.uv.fs_stat(vim.fs.joinpath(cur, "base.apk")) then
+      return cur, "unpacked"
+    end
+    local parent = vim.fs.dirname(cur)
+    if parent == cur then break end
+    cur = parent
+  end
+  return nil, nil
+end
+
+--- Find an active `dexrs` LSP client serving `root` (or attached to `buf`, or any active client).
+---@param root? string
+---@param buf? integer
+---@return vim.lsp.Client?
+function M.get_client(root, buf)
+  if buf then
+    local attached = vim.lsp.get_clients({ bufnr = buf, name = "dexrs" })
+    if #attached > 0 then return attached[1] end
+  end
+  local all = vim.lsp.get_clients({ name = "dexrs" })
+  if #all == 0 then return nil end
+  if not root then return all[1] end
+  local abs = util.absolute(root)
+  for _, c in ipairs(all) do
+    if c.root_dir and util.absolute(c.root_dir) == abs then
+      return c
+    end
+  end
+  return all[1]
+end
+
+--- Handle `dexrs/buffersReloaded` server notifications cleanly (updating read-only buffers live
+--- when renames, comments, mapping imports, or external MCP edits commit).
+function M.on_buffers_reloaded(_, result)
+  if type(result) ~= "table" then return end
+  local files = result.files or {}
+  local updated_any = false
+  for _, item in ipairs(files) do
+    if type(item) == "table" and type(item.uri) == "string" then
+      local fname = vim.uri_to_fname(item.uri)
+      local bufnr = vim.fn.bufnr(fname)
+      if bufnr ~= -1 and vim.api.nvim_buf_is_loaded(bufnr) and not vim.bo[bufnr].modified then
+        if type(item.text) == "string" then
+          local was_mod = vim.bo[bufnr].modifiable
+          local was_ro = vim.bo[bufnr].readonly
+          vim.bo[bufnr].modifiable = true
+          vim.bo[bufnr].readonly = false
+          local lines = vim.split(item.text, "\n", { plain = true })
+          vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+          vim.bo[bufnr].modified = false
+          vim.bo[bufnr].modifiable = was_mod
+          vim.bo[bufnr].readonly = was_ro
+          updated_any = true
+        else
+          vim.api.nvim_buf_call(bufnr, function()
+            vim.cmd("silent! checktime")
+          end)
+          updated_any = true
+        end
+      end
+    end
+  end
+  if not updated_any and type(result.uris) == "table" and #result.uris > 0 then
+    vim.cmd("silent! checktime")
+  end
+end
+
+--- Client-side LSP commands advertised by `dexrs lsp` codeLens / codeAction.
+function M.commands()
+  local function jump_and_run(cmd, args)
+    if args and args[1] and type(args[1]) == "string" then
+      local file = args[1]
+      if vim.startswith(file, "file://") then
+        file = vim.uri_to_fname(file)
+      end
+      if vim.api.nvim_buf_get_name(0) ~= file then
+        vim.cmd.edit({ args = { vim.fn.fnameescape(file) }, mods = { hide = true } })
+      end
+      if type(args[2]) == "number" and type(args[3]) == "number" then
+        local row = math.min(args[2] + 1, vim.api.nvim_buf_line_count(0))
+        vim.api.nvim_win_set_cursor(0, { row, args[3] })
+      end
+    end
+    require("dexrs").run(cmd)
+  end
+
+  return {
+    ["dexrs.smali"] = function(command) jump_and_run("smali", command.arguments) end,
+    ["dexrs.ir"] = function(command) jump_and_run("ir", command.arguments) end,
+    ["dexrs.references"] = function(command) jump_and_run("references", command.arguments) end,
+    ["dexrs.referencesSupers"] = function(command) jump_and_run("references-supers", command.arguments) end,
+    ["dexrs.implementations"] = function(command) jump_and_run("implementations", command.arguments) end,
+    ["dexrs.info"] = function(command) jump_and_run("info", command.arguments) end,
+    ["dexrs.dashboard"] = function() require("dexrs").run("dashboard") end,
+  }
+end
+
+--- Build the native `vim.lsp.Config` table for `dexrs lsp` (Neovim 0.11+).
+function M.config()
+  local opts = config.options.lsp or {}
+  local dexrs_reload = opts.dexrs_reload ~= false
+  return {
+    cmd = function(dispatchers, cfg)
+      local bin = M.dexrs_bin()
+      local sock = M.lsp_socket()
+      if sock then
+        return vim.lsp.rpc.start({ bin, "lsp", "--connect", sock }, dispatchers)
+      end
+      local argv = { bin, "lsp" }
+      if cfg and cfg.root_dir and cfg.root_dir ~= "" then
+        local root, kind = M.find_root(vim.fs.joinpath(cfg.root_dir, "dummy.java"))
+        if kind == "export" then
+          vim.list_extend(argv, { "--export", root })
+          local paired = dir.auto_input(root)
+          if paired and paired ~= "" then
+            vim.list_extend(argv, { "--input", paired })
+          end
+        elseif kind == "unpacked" then
+          vim.list_extend(argv, { "--input", root })
+          if opts.target and opts.target ~= "" then
+            vim.list_extend(argv, { "--target", opts.target })
+          end
+        end
+      end
+      return vim.lsp.rpc.start(argv, dispatchers)
+    end,
+    filetypes = { "java", "kotlin" },
+    root_dir = function(bufnr, on_dir)
+      local name = vim.api.nvim_buf_get_name(bufnr)
+      local root = M.find_root(name)
+      if root then on_dir(root) end
+    end,
+    init_options = {
+      dexrsReload = dexrs_reload,
+      inlayHints = opts.inlay_hints ~= false,
+      codeLens = opts.code_lens ~= false,
+      diagnostics = opts.diagnostics ~= false,
+    },
+    settings = {
+      dexrs = {
+        dexrsReload = dexrs_reload,
+        inlayHints = opts.inlay_hints ~= false,
+        codeLens = opts.code_lens ~= false,
+        diagnostics = opts.diagnostics ~= false,
+      },
+    },
+    handlers = {
+      ["dexrs/buffersReloaded"] = M.on_buffers_reloaded,
+    },
+    commands = M.commands(),
+  }
+end
+
+--- Register and enable the native `dexrs` LSP server (Neovim 0.11+).
+function M.setup()
+  local opts = config.options.lsp
+  if not opts or opts.enabled == false then return end
+  if not (vim.lsp and vim.lsp.config and vim.lsp.enable) then return end
+  if not (vim.lsp.config["dexrs"] and vim.lsp.config["dexrs"].cmd) then
+    vim.lsp.config("dexrs", M.config())
+  end
+  vim.lsp.enable("dexrs")
+  configured = true
+end
+
+--- Send any LSP request to an active `dexrs` client.
+---@param method string
+---@param params? table
+---@param cb fun(result: any, err?: string)
+---@param root? string
+---@param buf? integer
+---@return boolean
+function M.request(root, method, params, cb, buf)
+  local c = M.get_client(root, buf)
+  if not c then
+    if cb then cb(nil, "No active dexrs LSP client (use :Dexrs open <apk>)") end
+    return false
+  end
+  c:request(method, params or {}, function(err, result)
+    if err then
+      if cb then cb(nil, err.message or tostring(err)) end
+    else
+      if cb then cb(result, nil) end
+    end
+  end)
+  return true
+end
+
+--- Open an APK/DEX/unpacked dir directly in native `dexrs lsp` (zero-export), starting a
+--- client if none is running yet.
+---@param path string
+---@param opts? { target?: string, plugins?: string[], project_file?: string }
+---@param cb? fun(summary: table?, err?: string)
+function M.open_project(path, opts, cb)
+  opts = opts or {}
+  local abs = util.absolute(path)
+  local target = opts.target or (config.options.lsp and config.options.lsp.target) or "kotlin"
+  local existing = M.get_client(nil, 0)
+  if existing then
+    existing:request("dexrs/openProject", {
+      path = abs,
+      target = target,
+      plugins = opts.plugins,
+      projectFile = opts.project_file,
+    }, function(err, res)
+      if err then
+        if cb then cb(nil, err.message or tostring(err)) end
+      else
+        if cb then cb(res, nil) end
+      end
+    end)
+    return
+  end
+
+  local bin = M.dexrs_bin()
+  local sock = M.lsp_socket()
+  local lsp_opts = config.options.lsp or {}
+  local cmd
+  if sock then
+    cmd = { bin, "lsp", "--connect", sock }
+  else
+    cmd = { bin, "lsp", "--input", abs, "--target", target }
+    if opts.plugins and #opts.plugins > 0 then
+      vim.list_extend(cmd, { "--plugins", table.concat(opts.plugins, ",") })
+    end
+    if opts.project_file and opts.project_file ~= "" then
+      vim.list_extend(cmd, { "--project-file", opts.project_file })
+    end
+  end
+
+  local init_opts = {
+    dexrsReload = lsp_opts.dexrs_reload ~= false,
+    inlayHints = lsp_opts.inlay_hints ~= false,
+    codeLens = lsp_opts.code_lens ~= false,
+    diagnostics = lsp_opts.diagnostics ~= false,
+  }
+  if sock then
+    init_opts.path = abs
+    init_opts.target = target
+    init_opts.plugins = opts.plugins
+  end
+
+  local client_id = vim.lsp.start({
+    name = "dexrs",
+    cmd = cmd,
+    root_dir = vim.fn.isdirectory(abs) == 1 and abs or vim.fs.dirname(abs),
+    init_options = init_opts,
+    settings = { dexrs = init_opts },
+    handlers = { ["dexrs/buffersReloaded"] = M.on_buffers_reloaded },
+    commands = M.commands(),
+    on_init = function(client)
+      vim.schedule(function()
+        client:request("dexrs/status", {}, function(err, st)
+          if err then
+            if cb then cb(nil, err.message or tostring(err)) end
+          else
+            if cb then cb(st.summary or st, nil) end
+          end
+        end)
+      end)
+    end,
+  })
+  if not client_id and cb then
+    cb(nil, "Failed to start `dexrs lsp` (" .. bin .. ")")
+  end
+end
+
+--- Reload project on active client (re-checks input mtime/SHA-256 and syncs `.dexrs-project.json`).
+function M.reload_project(root, cb)
+  return M.request(root, "dexrs/reloadProject", {}, cb)
+end
+
+--- Legacy compatibility aliases.
+function M.reindex(root, cb)
+  return M.reload_project(root, cb)
+end
+
+function M.set_input(root, input, cb)
+  return M.open_project(input, {}, cb)
+end
+
+function M.is_configured()
+  return configured
+end
+
+return M

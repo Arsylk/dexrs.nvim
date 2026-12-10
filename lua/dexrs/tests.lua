@@ -144,10 +144,14 @@ local function suite()
         local report = table.concat(vim.fn.readfile(file .. ".dexrs/report.json"), "\n")
         assert(report:find("string-decrypt", 1, true), "string-decrypt not enabled")
         eq("nofile", vim.bo.buftype)
-        -- Reopening reuses the export without asking again for a re-export.
+        -- Reopening reuses the export without asking again for a re-export, showing the dashboard.
         vim.cmd("bwipe!")
         vim.cmd.edit(vim.fn.fnameescape(file))
-        wait("reuse", function() return (vim.api.nvim_buf_get_lines(0, 3, 4, false)[1] or ""):find("reusing", 1, true) end)
+        wait("reuse", function()
+          local txt = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+          return txt:find("CACHED EXPORT", 1, true) ~= nil and txt:find("Decompilation Report", 1, true) ~= nil
+        end)
+        eq("dexrs", vim.bo.filetype)
         -- "Open normally" shows the bytes.
         vim.cmd("bwipe!")
         vim.ui.select = function(items, _, cb) cb(items[2], 2) end
@@ -158,11 +162,66 @@ local function suite()
       vim.ui.select = select
       vim.fn.delete(tmp, "rf")
       assert(ok, err)
-      print("ok: opening a .dex")
+      print("ok: opening a .dex + live dashboard")
+
+      -- Unpacked APK directory (multidex classes.dex + classes2.dex)
+      local unpacked = assert(vim.uv.fs_mkdtemp(root .. "/.scratch/lua unpacked-XXXXXX"))
+      ok, err = xpcall(function()
+        local unzip = vim.system({ "unzip", "-q", input, "-d", unpacked }):wait()
+        eq(0, unzip.code)
+        local dir_mod = require("dexrs.dir")
+        local info = dir_mod.classify(unpacked)
+        assert(info and info.kind == "unpacked_dex", "expected unpacked_dex, got " .. vim.inspect(info))
+        assert(#info.dex_files >= 2, "expected multidex unpacked dir")
+        require("dexrs.open").open_path(unpacked)
+        wait("unpacked dir export", function() return vim.uv.fs_stat(unpacked .. "/.dexrs/.dexrs-nvim/meta.json") end)
+        assert(vim.uv.fs_stat(unpacked .. "/.dexrs/nav.jsonl"), "expected nav.jsonl from unpacked dir export")
+        assert(vim.uv.fs_stat(unpacked .. "/.dexrs/.dexrs-nvim/source.apk"), "expected packed source.apk")
+        wait("unpacked dashboard ready", function()
+          local txt = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+          return txt:find("Decompilation Report", 1, true) ~= nil and txt:find("Navigation & LSP", 1, true) ~= nil
+        end)
+        vim.cmd("bwipe!")
+      end, debug.traceback)
+      vim.fn.delete(unpacked, "rf")
+      assert(ok, err)
+      print("ok: unpacked APK directory export + dashboard")
     end
   else
     print("skip: smali/export (dexrs not executable)")
   end
+
+  -- Native LSP client end-to-end test inside Neovim
+  edit(caller)
+  wait("native dexrs LSP attach", function()
+    return #vim.lsp.get_clients({ bufnr = 0, name = "dexrs" }) > 0
+  end)
+  local lsp_client = vim.lsp.get_clients({ bufnr = 0, name = "dexrs" })[1]
+  goto_name(5, "compute")
+  local pos = api.nvim_win_get_cursor(0)
+  local params = {
+    textDocument = { uri = vim.uri_from_bufnr(0) },
+    position = { line = pos[1] - 1, character = pos[2] },
+  }
+  local def_res = lsp_client:request_sync("textDocument/definition", params, 5000, 0)
+  assert(def_res and def_res.result and #def_res.result == 1, "LSP definition failed: " .. vim.inspect(def_res))
+  eq(vim.uri_from_fname(callee), def_res.result[1].targetUri)
+  local hov_res = lsp_client:request_sync("textDocument/hover", params, 5000, 0)
+  assert(hov_res and hov_res.result and hov_res.result.contents.value:find("Callee;->compute", 1, true),
+    "LSP hover failed: " .. vim.inspect(hov_res))
+  local sym_res = lsp_client:request_sync("textDocument/documentSymbol", { textDocument = { uri = vim.uri_from_bufnr(0) } }, 5000, 0)
+  assert(sym_res and sym_res.result and #sym_res.result > 0, "LSP documentSymbol failed")
+  local ws_res = lsp_client:request_sync("workspace/symbol", { query = "Callee" }, 5000, 0)
+  assert(ws_res and ws_res.result and #ws_res.result > 0, "LSP workspace/symbol failed")
+  print("ok: native Neovim LSP (definition, hover, documentSymbol, workspace/symbol)")
+
+  -- Dashboard on existing export
+  vim.cmd.Dexrs("dashboard")
+  wait("export dashboard", function()
+    local txt = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    return vim.bo.filetype == "dexrs" and txt:find("Decompilation Report", 1, true) ~= nil and txt:find("dexrs-nav attached", 1, true) ~= nil
+  end)
+  print("ok: export dashboard with live LSP status")
 end
 
 function M.run()
