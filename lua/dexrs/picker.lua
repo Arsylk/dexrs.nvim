@@ -96,7 +96,11 @@ function M.symbols(kind, initial_query)
   local allow = KIND_ALLOW[kind]
   local title = "Dexrs " .. kind .. " (LSP)"
   local function show(query)
-    lsp.request(nil, "workspace/symbol", { query = query or "" }, function(syms, err)
+    local lsp_query = query or ""
+    if lsp_query:find("%.", 1, false) and not lsp_query:find("/", 1, true) then
+      lsp_query = lsp_query:gsub("%.", "/")
+    end
+    lsp.request(nil, "workspace/symbol", { query = lsp_query }, function(syms, err)
       if err then return util.notify(err, vim.log.levels.ERROR) end
       local items = {}
       for _, s in ipairs(syms or {}) do
@@ -171,7 +175,8 @@ function M.packages(opts)
         ),
         pkg = p,
         on_confirm = function(it)
-          M.symbols("classes", it.pkg.name or "")
+          local pkg_q = (it.pkg.name or ""):gsub("%.", "/")
+          M.symbols("classes", pkg_q)
         end,
       }
     end
@@ -309,7 +314,8 @@ function M.strings(raw_query, opts)
     }, function(res, err)
       if err then return util.notify(err, vim.log.levels.ERROR) end
       local items = {}
-      for _, m in ipairs(res.items or {}) do
+      local dex_items = (res.dexStrings and res.dexStrings.items) or res.items or {}
+      for _, m in ipairs(dex_items) do
         local preview = (m.value or ""):gsub("[\r\n\t]+", " "):sub(1, 100)
         local sites = m.sites or {}
         if #sites == 0 then
@@ -318,8 +324,9 @@ function M.strings(raw_query, opts)
           }
         else
           for _, site in ipairs(sites) do
+            local at = (site.at and site.at ~= vim.NIL and site.at) or (site.offset and site.offset ~= vim.NIL and site.offset) or "0x0"
             items[#items + 1] = {
-              text = string.format('%s @%s  "%s"', site.methodDescriptor or "", site.offset or "0x0", preview),
+              text = string.format('%s @%s  "%s"', site.methodDescriptor or "", at, preview),
               descriptor = site.methodDescriptor,
               on_confirm = function(it) M.jump_to_descriptor(it.descriptor) end,
             }
@@ -328,8 +335,9 @@ function M.strings(raw_query, opts)
       end
       for _, dm in ipairs(res.decryptedStrings or {}) do
         local preview = (dm.value or ""):gsub("[\r\n\t]+", " "):sub(1, 100)
+        local at = (dm.at and dm.at ~= vim.NIL and dm.at) or (dm.offset and dm.offset ~= vim.NIL and dm.offset) or "0x0"
         items[#items + 1] = {
-          text = string.format('[decrypted] %s @%s  "%s"', dm.methodDescriptor or "", dm.offset or "0x0", preview),
+          text = string.format('[decrypted] %s @%s  "%s"', dm.methodDescriptor or "", at, preview),
           descriptor = dm.methodDescriptor,
           on_confirm = function(it) M.jump_to_descriptor(it.descriptor) end,
         }
@@ -383,9 +391,11 @@ function M.constants(raw_query)
       if err then return util.notify(err, vim.log.levels.ERROR) end
       local items = {}
       for _, it in ipairs(res.items or {}) do
-        local loc = it.offset and (" @" .. it.offset) or (it.byteOffset and (" +" .. it.byteOffset) or "")
+        local has_off = it.offset and it.offset ~= vim.NIL
+        local has_boff = it.byteOffset and it.byteOffset ~= vim.NIL
+        local loc = has_off and (" @" .. tostring(it.offset)) or (has_boff and (" +" .. tostring(it.byteOffset)) or "")
         items[#items + 1] = {
-          text = string.format("[%s] %s%s  = %s", it.kind or "const", it.memberDescriptor or it.classDescriptor or "", loc, it.valueDisplay or ""),
+          text = string.format("[%s] %s%s  = %s", it.kind or "const", it.memberDescriptor or it.classDescriptor or "", loc, (it.valueDisplay and it.valueDisplay ~= vim.NIL and it.valueDisplay) or ""),
           descriptor = it.memberDescriptor or it.classDescriptor,
           on_confirm = function(x) M.jump_to_descriptor(x.descriptor) end,
         }
@@ -572,15 +582,16 @@ function M.resources(query, type_filter)
       if #list == 0 then return util.notify("No matching resources.arsc entries for: " .. q) end
       local items = {}
       for _, r in ipairs(list) do
-        local val = (r.value and r.value ~= vim.NIL and r.value ~= "") and (" = " .. tostring(r.value)) or ""
+        local hex = r.id or r.hex or ""
+        local val = (r.value and r.value ~= "") and (" = " .. tostring(r.value)) or ""
         local ref = r.qualified or ("@" .. tostring(r.type or "?") .. "/" .. tostring(r.name or "?"))
         items[#items + 1] = {
-          text = string.format("%s  %s%s", tostring(r.hex or ""), ref, val),
-          hex = r.hex,
+          text = string.format("%s  %s%s", tostring(hex), ref, val),
+          hex = hex,
           ref = ref,
           value = r.value,
           on_confirm = function(it)
-            local summary = it.hex .. " -> " .. it.ref .. (it.value and it.value ~= vim.NIL and (" = " .. tostring(it.value)) or "")
+            local summary = it.hex .. " -> " .. it.ref .. (it.value and (" = " .. tostring(it.value)) or "")
             vim.fn.setreg("+", it.hex)
             util.notify("Copied " .. summary)
           end,

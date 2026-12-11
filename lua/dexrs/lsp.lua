@@ -184,8 +184,16 @@ function M.config()
     filetypes = { "java", "kotlin" },
     root_dir = function(bufnr, on_dir)
       local name = vim.api.nvim_buf_get_name(bufnr)
-      local root = M.find_root(name)
-      if root then on_dir(root) end
+      local root, kind = M.find_root(name)
+      if not root then return end
+      if kind == "cache" then
+        local existing = M.get_client(nil, bufnr)
+        if existing and existing.root_dir and existing.root_dir ~= "" then
+          on_dir(existing.root_dir)
+          return
+        end
+      end
+      on_dir(root)
     end,
     init_options = {
       dexrsReload = dexrs_reload,
@@ -220,6 +228,24 @@ function M.setup()
   configured = true
 end
 
+--- Recursively replace Neovim's `vim.NIL` userdata sentinel with plain Lua `nil`
+--- so LSP JSON responses with `null` fields never crash string concatenation or arithmetic.
+---@param v any
+---@return any
+local function strip_vim_nil(v)
+  if v == vim.NIL then return nil end
+  if type(v) == "table" then
+    for k, val in pairs(v) do
+      if val == vim.NIL then
+        v[k] = nil
+      elseif type(val) == "table" then
+        strip_vim_nil(val)
+      end
+    end
+  end
+  return v
+end
+
 --- Send any LSP request to an active `dexrs` client.
 ---@param root? string
 ---@param method string
@@ -237,7 +263,7 @@ function M.request(root, method, params, cb, buf)
     if err then
       if cb then cb(nil, err.message or tostring(err)) end
     else
-      if cb then cb(result, nil) end
+      if cb then cb(strip_vim_nil(result), nil) end
     end
   end)
   return true
@@ -263,7 +289,7 @@ function M.open_project(path, opts, cb)
       if err then
         if cb then cb(nil, err.message or tostring(err)) end
       else
-        if cb then cb(res, nil) end
+        if cb then cb(strip_vim_nil(res), nil) end
       end
     end)
     return
@@ -311,7 +337,8 @@ function M.open_project(path, opts, cb)
           if err then
             if cb then cb(nil, err.message or tostring(err)) end
           else
-            if cb then cb(st.summary or st, nil) end
+            local clean = strip_vim_nil(st)
+            if cb then cb(clean and (clean.summary or clean), nil) end
           end
         end)
       end)
