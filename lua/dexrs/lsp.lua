@@ -274,32 +274,105 @@ function M.request(root, method, params, cb, buf)
   return true
 end
 
+--- Helper: optionally run `dexrs/importMappings` after project open succeeds, then invoke `cb`.
+---@param client vim.lsp.Client
+---@param summary table?
+---@param mapping_file? string
+---@param cb? fun(summary: table?, err?: string)
+local function finish_open(client, summary, mapping_file, cb)
+  local map_raw = type(mapping_file) == "string" and vim.trim(mapping_file) or ""
+  if map_raw == "" then
+    if cb then cb(summary, nil) end
+    return
+  end
+
+  local map_path = util.absolute(map_raw)
+  local req_params = { path = map_path }
+  if type(summary) == "table" then
+    local pid = summary.projectId or summary.id
+    if type(pid) == "string" and pid ~= "" then
+      req_params.projectId = pid
+    end
+  end
+
+  client:request("dexrs/importMappings", req_params, function(merr, mres)
+    if merr then
+      local msg = merr.message or tostring(merr)
+      if type(summary) == "table" then
+        summary.mappingImportError = msg
+      end
+      util.notify(
+        "dexrs: mapping import failed (" .. vim.fs.basename(map_path) .. "): " .. msg,
+        vim.log.levels.ERROR
+      )
+    else
+      local clean_m = strip_vim_nil(mres)
+      local r = (clean_m and clean_m.report) or {}
+      if type(summary) == "table" then
+        summary.importedMappings = r
+      end
+      util.notify(string.format(
+        "Imported %s mappings (%s): %d classes, %d fields, %d methods (skipped %d)",
+        r.format or "auto",
+        vim.fs.basename(map_path),
+        r.classes_applied or 0,
+        r.fields_applied or 0,
+        r.methods_applied or 0,
+        r.skipped_invalid or 0
+      ))
+    end
+    if cb then cb(summary, nil) end
+  end)
+end
+
 --- Open an APK/DEX/unpacked dir directly in native `dexrs lsp` (zero-export), starting a
 --- client if none is running yet.
 ---@param path string
----@param opts? { target?: string, plugins?: string[], project_file?: string }
+---@param opts? { target?: string, verify?: string, rename_short?: boolean, no_tidy?: boolean, compose_plain?: boolean, export_all?: boolean, plugins?: string[], plugin_options?: table<string, string>, project_file?: string, mapping_file?: string }
 ---@param cb? fun(summary: table?, err?: string)
 function M.open_project(path, opts, cb)
   opts = opts or {}
   local abs = util.absolute(path)
   local target = opts.target or (config.options.lsp and config.options.lsp.target) or "kotlin"
+  local verify = (type(opts.verify) == "string" and opts.verify ~= "" and opts.verify ~= "default") and opts.verify or nil
+  local rename_short = opts.rename_short == true
+  local no_tidy = opts.no_tidy == true
+  local compose_plain = (target == "kotlin") and (opts.compose_plain == true) or false
   local export_all = opts.export_all
   if export_all == nil then
     export_all = config.options.lsp and config.options.lsp.export_all == true
   end
+  local plugins = (type(opts.plugins) == "table" and #opts.plugins > 0) and opts.plugins or nil
+  local plugin_options = (type(opts.plugin_options) == "table" and next(opts.plugin_options) ~= nil)
+      and opts.plugin_options
+    or nil
+  local project_file = (type(opts.project_file) == "string" and vim.trim(opts.project_file) ~= "")
+      and util.absolute(vim.trim(opts.project_file))
+    or nil
+  local mapping_file = (type(opts.mapping_file) == "string" and vim.trim(opts.mapping_file) ~= "")
+      and vim.trim(opts.mapping_file)
+    or nil
+
+  local open_params = {
+    path = abs,
+    target = target,
+    verify = verify,
+    renameShort = rename_short or nil,
+    noTidy = no_tidy or nil,
+    composePlain = compose_plain or nil,
+    exportAll = export_all or nil,
+    plugins = plugins,
+    pluginOptions = plugin_options,
+    projectFile = project_file,
+  }
+
   local existing = M.get_client(nil, 0)
   if existing then
-    existing:request("dexrs/openProject", {
-      path = abs,
-      target = target,
-      plugins = opts.plugins,
-      projectFile = opts.project_file,
-      exportAll = export_all or nil,
-    }, function(err, res)
+    existing:request("dexrs/openProject", open_params, function(err, res)
       if err then
         if cb then cb(nil, err.message or tostring(err)) end
       else
-        if cb then cb(strip_vim_nil(res), nil) end
+        finish_open(existing, strip_vim_nil(res), mapping_file, cb)
       end
     end)
     return
@@ -308,58 +381,59 @@ function M.open_project(path, opts, cb)
   local bin = M.dexrs_bin()
   local sock = M.lsp_socket()
   local lsp_opts = config.options.lsp or {}
-  local cmd
-  if sock then
-    cmd = { bin, "lsp", "--connect", sock }
-  else
-    cmd = { bin, "lsp", "--input", abs, "--target", target }
-    if export_all then
-      cmd[#cmd + 1] = "--export-all"
-    end
-    if opts.plugins and #opts.plugins > 0 then
-      vim.list_extend(cmd, { "--plugins", table.concat(opts.plugins, ",") })
-    end
-    if opts.project_file and opts.project_file ~= "" then
-      vim.list_extend(cmd, { "--project-file", opts.project_file })
-    end
-  end
+  local cmd = sock and { bin, "lsp", "--connect", sock } or { bin, "lsp" }
 
-  local init_opts = {
+  -- Keep init_options and settings.dexrs strictly to runtime LSP settings;
+  -- project-open parameters are sent explicitly via `dexrs/openProject` in `on_init`.
+  local runtime_settings = {
     dexrsReload = lsp_opts.dexrs_reload ~= false,
     inlayHints = lsp_opts.inlay_hints ~= false,
     codeLens = lsp_opts.code_lens ~= false,
     diagnostics = lsp_opts.diagnostics ~= false,
-    exportAll = export_all == true,
+    exportAll = lsp_opts.export_all == true,
   }
-  if sock then
-    init_opts.path = abs
-    init_opts.target = target
-    init_opts.plugins = opts.plugins
+
+  local settled = false
+  local function done(summary, err)
+    if settled then return end
+    settled = true
+    if cb then cb(summary, err) end
   end
 
   local client_id = vim.lsp.start({
     name = "dexrs",
     cmd = cmd,
     root_dir = vim.fn.isdirectory(abs) == 1 and abs or vim.fs.dirname(abs),
-    init_options = init_opts,
-    settings = { dexrs = init_opts },
+    init_options = vim.deepcopy(runtime_settings),
+    settings = { dexrs = vim.deepcopy(runtime_settings) },
     handlers = { ["dexrs/buffersReloaded"] = M.on_buffers_reloaded },
     commands = M.commands(),
     on_init = function(client)
       vim.schedule(function()
-        client:request("dexrs/status", {}, function(err, st)
+        if settled then return end
+        local ok_req = client:request("dexrs/openProject", open_params, function(err, res)
+          if settled then return end
           if err then
-            if cb then cb(nil, err.message or tostring(err)) end
+            done(nil, err.message or tostring(err))
           else
-            local clean = strip_vim_nil(st)
-            if cb then cb(clean and (clean.summary or clean), nil) end
+            finish_open(client, strip_vim_nil(res), mapping_file, done)
           end
         end)
+        if not ok_req then
+          done(nil, "dexrs lsp client closed before `dexrs/openProject` could be sent")
+        end
+      end)
+    end,
+    on_exit = function(code, signal)
+      vim.schedule(function()
+        if not settled then
+          done(nil, string.format("dexrs lsp exited with code %s (signal %s)", tostring(code), tostring(signal)))
+        end
       end)
     end,
   }, { attach = false })
-  if not client_id and cb then
-    cb(nil, "Failed to start `dexrs lsp` (" .. bin .. ")")
+  if not client_id then
+    done(nil, "Failed to start `dexrs lsp` (" .. bin .. ")")
   end
 end
 

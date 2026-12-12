@@ -22,8 +22,15 @@ function M.statusline(win)
 end
 
 local specs = {
-  { "open", "Open an APK, DEX, or unpacked APK dir live in dexrs lsp", function(_, a)
-    require("dexrs.open").open_path(a[1], a[2])
+  { "open", "Open an APK, DEX, or unpacked APK dir (opens form when target is omitted)", function(_, a)
+    if (a[1] == "kotlin" or a[1] == "java") and not a[2] and not vim.uv.fs_stat(a[1]) then
+      require("dexrs.open").open_path(nil, a[1])
+    else
+      require("dexrs.open").open_path(a[1], a[2])
+    end
+  end },
+  { "open-form", "Open the interactive Open Project Form for an APK, DEX, or dir", function(_, a)
+    require("dexrs.open").open_path(a[1])
   end },
   { "definition", "Jump to definition (LSP)", function() vim.lsp.buf.definition() end },
   { "references", "Find references (LSP)", function() vim.lsp.buf.references() end },
@@ -175,7 +182,7 @@ function M.run(name, args)
   local spec = commands[name]
   if not spec then return warn("Unknown Dexrs subcommand: " .. tostring(name)) end
   args = args or {}
-  if name == "open" then return spec[3](nil, args) end
+  if name == "open" or name == "open-form" then return spec[3](nil, args) end
   local ctx = context.context()
   if not ctx.lsp and not lsp.get_client(ctx.root, ctx.buf) then
     return warn("No active dexrs LSP client; run :Dexrs open <apk|dex|dir>")
@@ -189,7 +196,13 @@ function M.complete(lead, line, pos)
   local values = {}
   if not name then
     values = vim.tbl_keys(commands)
-  elseif name == "open" or name == "import-mappings" then
+  elseif name == "open" then
+    if rest:match("^open%s+%S+%s+") then
+      values = { "kotlin", "java" }
+    else
+      return vim.fn.getcompletion(lead, "file")
+    end
+  elseif name == "open-form" or name == "import-mappings" then
     return vim.fn.getcompletion(lead, "file")
   elseif name == "view" then
     values = { "java", "kotlin", "raw", "rename-short", "compose-plain" }

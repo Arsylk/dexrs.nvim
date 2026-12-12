@@ -48,7 +48,8 @@ M.defaults = {
   },
   -- Picker backend: "snacks" or "select" (vim.ui.select). nil picks snacks when available.
   picker = nil,
-  -- Opening a .dex or .apk file: "ask" (prompt), "lsp" (open immediately), or "off".
+  -- Opening a .dex or .apk file: "ask" (open the interactive Open Project Form),
+  -- "lsp" (skip the form and open immediately in dexrs lsp), or "off" (open raw file).
   open_binary = "ask",
   -- Starting Neovim inside an unpacked APK directory (`classes.dex` / `base.apk`):
   -- "open", "ask", "notify", or "off".
