@@ -20,6 +20,9 @@ M.defaults = {
     inlay_hints = true,
     code_lens = true,
     diagnostics = true,
+    -- Eagerly export every class into `~/.cache/dexrs/v1/projects/<id>/src/` in the background
+    -- as soon as a project opens, enabling direct filesystem browsing and instant picker previews.
+    export_all = false,
   },
   -- Buffer-local keymaps under this prefix in decompiled/smali buffers (false to disable).
   prefix = "<leader>d",

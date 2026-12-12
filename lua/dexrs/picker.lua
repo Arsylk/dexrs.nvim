@@ -12,9 +12,48 @@ local function snacks()
   end
 end
 
+local last_src_root = nil
+
+--- Smart previewer for Dexrs Snacks pickers: uses Snacks' built-in file preview whenever the
+--- target file has been materialized on disk (e.g. via `export_all = true` or prior open),
+--- and otherwise shows a clean summary instead of a missing-file error.
+local function dexrs_preview(ctx)
+  local item = ctx.item
+  if item then
+    if not item.file and item.descriptor and last_src_root then
+      local found = exported_file_for_descriptor(last_src_root, item.descriptor)
+      if found then
+        item.file = found
+      end
+    end
+    if item.file and vim.uv.fs_stat(item.file) then
+      return require("snacks.picker.preview").file(ctx)
+    end
+  end
+  local lines = {}
+  if item then
+    if item.text and item.text ~= "" then
+      lines[#lines + 1] = item.text
+    end
+    if item.descriptor and item.descriptor ~= "" then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "Descriptor: " .. item.descriptor
+    end
+    if item.file and item.file ~= "" then
+      lines[#lines + 1] = "Cache path: " .. item.file
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "(Not yet materialized on disk — press <CR> to decompile, or run :Dexrs export-all)"
+  end
+  ctx.preview:set_lines(lines)
+end
+
 local function pick(picker, opts, tag)
   opts.format = opts.format or "text"
   opts.layout = opts.layout or { preset = "ivy" }
+  if opts.preview == nil then
+    opts.preview = dexrs_preview
+  end
   opts.confirm = opts.confirm or function(p, item)
     p:close()
     if item and item.dexrs_loc then
@@ -24,6 +63,78 @@ local function pick(picker, opts, tag)
     end
   end
   return picker.pick(opts)
+end
+
+--- Best-effort map from a DEX descriptor (`Lpkg/Cls$Inner;->...`) to an already-exported file
+--- under `src_root`, enabling instant Snacks file previews without triggering decompilation.
+---@param src_root? string
+---@param descriptor? string
+---@return string?
+local function exported_file_for_descriptor(src_root, descriptor)
+  if not src_root or src_root == "" or not descriptor or descriptor == "" then return nil end
+  local cls = descriptor:match("^L([^;]+);")
+  if not cls then return nil end
+  local pkg, simple = cls:match("^(.*)/([^/]+)$")
+  local top = (simple or cls):match("^([^$]+)") or (simple or cls)
+  local stem = pkg and (pkg .. "/" .. top) or top
+  for _, ext in ipairs({ ".kt", ".java" }) do
+    local cand = vim.fs.joinpath(src_root, stem .. ext)
+    if vim.uv.fs_stat(cand) then
+      return cand
+    end
+  end
+  return nil
+end
+
+--- Fetch the active project's materialized `srcRoot` directory (async).
+---@param cb fun(src_root?: string, status?: table)
+function M.with_src_root(cb)
+  lsp.request(nil, "dexrs/status", {}, function(st, err)
+    if err or not st then return cb(nil, nil) end
+    local summary = st.summary or st
+    local root = summary and summary.srcRoot
+    if root and root ~= "" then
+      last_src_root = root
+    end
+    cb(root, st)
+  end)
+end
+
+--- Browse all exported files under `srcRoot` using Snacks `files` (or `:edit <srcRoot>` fallback).
+function M.files()
+  M.with_src_root(function(src_root)
+    if not src_root or src_root == "" then
+      return util.notify("No active dexrs project (run :Dexrs open <apk>)", vim.log.levels.WARN)
+    end
+    vim.fn.mkdir(src_root, "p")
+    local picker = snacks()
+    if picker and picker.files then
+      picker.files({ cwd = src_root, title = "Dexrs exported files" })
+    else
+      vim.cmd.edit(vim.fn.fnameescape(src_root))
+    end
+  end)
+end
+
+--- Live-grep across all exported files under `srcRoot` using Snacks `grep`.
+---@param initial_query? string
+function M.grep(initial_query)
+  M.with_src_root(function(src_root)
+    if not src_root or src_root == "" then
+      return util.notify("No active dexrs project (run :Dexrs open <apk>)", vim.log.levels.WARN)
+    end
+    vim.fn.mkdir(src_root, "p")
+    local picker = snacks()
+    if picker and picker.grep then
+      picker.grep({
+        cwd = src_root,
+        search = (initial_query and initial_query ~= "") and initial_query or nil,
+        title = "Dexrs grep (exported src/)",
+      })
+    else
+      util.notify("Snacks picker is required for :Dexrs grep (exported dir: " .. src_root .. ")", vim.log.levels.INFO)
+    end
+  end)
 end
 
 --- Jump to an LSP `Location` (or `WorkspaceSymbol` via `workspaceSymbol/resolve`).
@@ -107,8 +218,27 @@ function M.symbols(kind, initial_query)
         if not allow or allow[s.kind] then
           local ktag = KIND_TAG[s.kind] or "sym"
           local container = s.containerName and s.containerName ~= "" and ("  " .. s.containerName) or ""
+          local loc = s.location
+          local file = (loc and loc.uri) and vim.uri_to_fname(loc.uri) or nil
+          if file and not last_src_root then
+            local proj_root = context.cache_project_root(file)
+            if proj_root then
+              last_src_root = vim.fs.joinpath(proj_root, "src")
+            end
+          end
+          local pos = nil
+          if loc and loc.range and loc.range.start then
+            local line = (loc.range.start.line or 0) + 1
+            local col = loc.range.start.character or 0
+            if line > 1 or col > 0 then
+              pos = { line, col }
+            end
+          end
           items[#items + 1] = {
             text = string.format("[%s] %s%s", ktag, s.name or "", container),
+            file = file,
+            pos = pos,
+            descriptor = (s.data and s.data.descriptor) or nil,
             symbol = s,
             on_confirm = function(it)
               lsp.request(nil, "workspaceSymbol/resolve", it.symbol, function(resolved, rerr)

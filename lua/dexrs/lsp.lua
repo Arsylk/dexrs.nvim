@@ -168,6 +168,9 @@ function M.config()
         return vim.lsp.rpc.start({ bin, "lsp", "--connect", sock }, dispatchers)
       end
       local argv = { bin, "lsp" }
+      if opts.export_all then
+        argv[#argv + 1] = "--export-all"
+      end
       if cfg and cfg.root_dir and cfg.root_dir ~= "" then
         local root, kind = M.find_root(vim.fs.joinpath(cfg.root_dir, "dummy.java"))
         if kind == "export" then
@@ -200,6 +203,7 @@ function M.config()
       inlayHints = opts.inlay_hints ~= false,
       codeLens = opts.code_lens ~= false,
       diagnostics = opts.diagnostics ~= false,
+      exportAll = opts.export_all == true,
     },
     settings = {
       dexrs = {
@@ -207,6 +211,7 @@ function M.config()
         inlayHints = opts.inlay_hints ~= false,
         codeLens = opts.code_lens ~= false,
         diagnostics = opts.diagnostics ~= false,
+        exportAll = opts.export_all == true,
       },
     },
     handlers = {
@@ -278,6 +283,10 @@ function M.open_project(path, opts, cb)
   opts = opts or {}
   local abs = util.absolute(path)
   local target = opts.target or (config.options.lsp and config.options.lsp.target) or "kotlin"
+  local export_all = opts.export_all
+  if export_all == nil then
+    export_all = config.options.lsp and config.options.lsp.export_all == true
+  end
   local existing = M.get_client(nil, 0)
   if existing then
     existing:request("dexrs/openProject", {
@@ -285,6 +294,7 @@ function M.open_project(path, opts, cb)
       target = target,
       plugins = opts.plugins,
       projectFile = opts.project_file,
+      exportAll = export_all or nil,
     }, function(err, res)
       if err then
         if cb then cb(nil, err.message or tostring(err)) end
@@ -303,6 +313,9 @@ function M.open_project(path, opts, cb)
     cmd = { bin, "lsp", "--connect", sock }
   else
     cmd = { bin, "lsp", "--input", abs, "--target", target }
+    if export_all then
+      cmd[#cmd + 1] = "--export-all"
+    end
     if opts.plugins and #opts.plugins > 0 then
       vim.list_extend(cmd, { "--plugins", table.concat(opts.plugins, ",") })
     end
@@ -316,6 +329,7 @@ function M.open_project(path, opts, cb)
     inlayHints = lsp_opts.inlay_hints ~= false,
     codeLens = lsp_opts.code_lens ~= false,
     diagnostics = lsp_opts.diagnostics ~= false,
+    exportAll = export_all == true,
   }
   if sock then
     init_opts.path = abs
@@ -343,7 +357,7 @@ function M.open_project(path, opts, cb)
         end)
       end)
     end,
-  })
+  }, { attach = false })
   if not client_id and cb then
     cb(nil, "Failed to start `dexrs lsp` (" .. bin .. ")")
   end

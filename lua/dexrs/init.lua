@@ -125,6 +125,22 @@ local specs = {
   { "fallbacks", "Browse fallback/hollowed methods", function(_, a)
     picker.fallbacks_lsp(a[1] == "all" and "all" or "cached")
   end },
+  { "export-all", "Eagerly export all classes to cache src/ in the background", function(c)
+    lsp.request(c.root, "dexrs/exportAll", {}, function(res, err)
+      if err then return notify_error(err) end
+      if res.done then
+        util.notify(string.format("All %d files already exported -> %s", res.totalFiles or 0, res.srcRoot or ""))
+      else
+        util.notify(string.format("Background export running (%d/%d) -> %s", res.exportedFiles or 0, res.totalFiles or 0, res.srcRoot or ""))
+      end
+    end, c.buf)
+  end },
+  { "files", "Browse exported files on disk (Snacks files / dir)", function()
+    picker.files()
+  end },
+  { "grep", "Live grep exported files on disk (Snacks grep)", function(_, a)
+    picker.grep(table.concat(a, " "))
+  end },
   { "reload", "Reload project & sync .dexrs-project.json", function(c)
     lsp.reload_project(c.root, function(_, err)
       if err then return notify_error(err) end
@@ -135,9 +151,15 @@ local specs = {
     lsp.request(c.root, "dexrs/status", {}, function(r, err)
       if err then return notify_error(err) end
       local s = r.summary or r
-      echo(("%s [%s]: %d classes, %d methods, %d kotlin, rev %d, %d cached units"):format(
+      local exp = r.export
+      local exp_str = ""
+      if exp and (exp.running or exp.done or (exp.exportedFiles or 0) > 0) then
+        local tag = exp.done and "exported" or "exporting"
+        exp_str = string.format(", %s %d/%d", tag, exp.exportedFiles or 0, exp.totalFiles or 0)
+      end
+      echo(("%s [%s]: %d classes, %d methods, %d kotlin, rev %d, %d cached%s (%s)"):format(
         s.name or "dexrs", s.readiness or "ready", s.classCount or 0, s.methodCount or 0,
-        s.kotlinClassCount or 0, s.editsRevision or 0, s.cachedUnits or 0
+        s.kotlinClassCount or 0, s.editsRevision or 0, s.cachedUnits or 0, exp_str, s.srcRoot or ""
       ))
     end, c.buf)
   end },
