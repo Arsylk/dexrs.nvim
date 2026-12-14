@@ -43,6 +43,9 @@ local specs = {
   { "ir", "Show SSA IR for method at cursor", function(c)
     require("dexrs.smali").show_ir(c)
   end },
+  { "eval", "Evaluate method in sandbox (LSP dexrs/eval)", function(c, a)
+    require("dexrs.eval").run(c, a)
+  end },
   { "view", "Preview class with target/tidy overrides (scratch split)", function(c, a)
     require("dexrs.smali").reconfigure(c, a[1])
   end },
@@ -210,6 +213,18 @@ function M.complete(lead, line, pos)
     values = { "proguard", "tiny2", "jobf" }
   elseif name == "fallbacks" then
     values = { "cached", "all" }
+  elseif name == "eval" then
+    values = {
+      "--trace",
+      "--program-only",
+      "--runidbg",
+      "--device=pixel8pro",
+      "--device=pixel5",
+      "--device=s24ultra",
+      "--device=xiaomi14",
+      "--fuel=",
+      "--no-jdk-helper",
+    }
   end
   table.sort(values)
   return vim.tbl_filter(function(s) return vim.startswith(s, lead) end, values)

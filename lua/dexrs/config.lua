@@ -3,8 +3,12 @@ local M = {}
 
 ---@class dexrs.Options
 M.defaults = {
-  -- The dex-rs CLI (v0.2.0+ with built-in `dexrs lsp` / `dexrs mcp` / `dexrs serve`).
+  -- The dex-rs CLI (v0.6.0+ with built-in `dexrs lsp` / `dexrs mcp` / `dexrs serve` / `dexrs eval`).
   dexrs = vim.uv.fs_stat("/opt/github/.bin/dexrs") and "/opt/github/.bin/dexrs" or "dexrs",
+  -- Optional environment variables merged into the `dexrs lsp` subprocess environment.
+  -- By default, `JAVA_HOME` and `RUNIDBG_CLI` are preserved (or auto-detected from standard
+  -- local paths when executable on disk) so `dexrs/eval` has JDK helper + runidbg ready.
+  env = nil,
   -- Make decompiled source buffers read-only (nomodifiable).
   readonly = true,
   -- Native LSP server (`dexrs lsp`) configuration.
@@ -29,6 +33,7 @@ M.defaults = {
   keys = {
     smali = "s", -- toggle source <-> smali
     ir = "v", -- show SSA IR for method at cursor
+    eval = "e", -- evaluate method in sandbox (LSP dexrs/eval)
     view = "V", -- scratch toggle view (java/kotlin/raw/rename-short/compose-plain)
     classes = "c", -- class picker
     methods = "m", -- method picker

@@ -20,11 +20,15 @@ end
 
 function M.run(apk_path)
   local dexrs = require("dexrs")
+  local config = require("dexrs.config")
   local lsp = require("dexrs.lsp")
+  local eval_mod = require("dexrs.eval")
   local context = require("dexrs.context")
   assert(type(dexrs.setup) == "function", "dexrs.setup missing")
   assert(type(dexrs.run) == "function", "dexrs.run missing")
   assert(type(dexrs.complete) == "function", "dexrs.complete missing")
+  assert_eq(config.defaults.keys.eval, "e", "default eval key")
+  assert(type(lsp.commands()["dexrs.eval"]) == "function", "missing dexrs.eval LSP command")
 
   local completions = dexrs.complete("", "Dexrs ", 6)
   assert(vim.tbl_contains(completions, "open"), "missing :Dexrs open")
@@ -34,6 +38,144 @@ function M.run(apk_path)
   assert(vim.tbl_contains(completions, "manifest"), "missing :Dexrs manifest")
   assert(vim.tbl_contains(completions, "smali"), "missing :Dexrs smali")
   assert(vim.tbl_contains(completions, "ir"), "missing :Dexrs ir")
+  assert(vim.tbl_contains(completions, "eval"), "missing :Dexrs eval")
+
+  local eval_flags = dexrs.complete("--", "Dexrs eval --", 13)
+  assert(vim.tbl_contains(eval_flags, "--trace"), "missing --trace completion")
+  assert(vim.tbl_contains(eval_flags, "--program-only"), "missing --program-only completion")
+  assert(vim.tbl_contains(eval_flags, "--runidbg"), "missing --runidbg completion")
+  assert(vim.tbl_contains(eval_flags, "--device=pixel8pro"), "missing --device=pixel8pro completion")
+  assert(vim.tbl_contains(eval_flags, "--device=pixel5"), "missing --device=pixel5 completion")
+  assert(vim.tbl_contains(eval_flags, "--device=s24ultra"), "missing --device=s24ultra completion")
+  assert(vim.tbl_contains(eval_flags, "--device=xiaomi14"), "missing --device=xiaomi14 completion")
+  assert(vim.tbl_contains(eval_flags, "--no-jdk-helper"), "missing --no-jdk-helper completion")
+
+  -- eval argument parsing & helper unit tests
+  assert_eq(eval_mod.method_has_params("La/B;->zero()V"), false, "zero-arg method_has_params")
+  assert_eq(eval_mod.method_has_params("La/B;->one(I)Ljava/lang/String;"), true, "one-arg method_has_params")
+
+  local parsed_eval, perr = eval_mod.parse_args({
+    "--trace",
+    "--program-only",
+    "--runidbg",
+    "--device=s24ultra",
+    "--fuel=250000",
+    "--no-jdk-helper",
+    "La/B;->dec(I)Ljava/lang/String;",
+    '{"args":[7]}',
+  })
+  assert(not perr and parsed_eval, "eval parse_args failed: " .. tostring(perr))
+  assert_eq(parsed_eval.method, "La/B;->dec(I)Ljava/lang/String;", "eval parsed method")
+  assert_eq(parsed_eval.opts.traceCalls, true, "eval --trace")
+  assert_eq(parsed_eval.opts.traceProgramOnly, true, "eval --program-only")
+  assert_eq(parsed_eval.opts.useRunidbg, true, "eval --runidbg")
+  assert_eq(parsed_eval.opts.device, "s24ultra", "eval --device")
+  assert_eq(parsed_eval.opts.maxFuel, 250000, "eval --fuel")
+  assert_eq(parsed_eval.opts.useJdkHelper, false, "eval --no-jdk-helper")
+  assert_eq(parsed_eval.args_provided, true, "eval json args_provided")
+  assert_eq(parsed_eval.opts.args[1], 7, "eval json args[1]")
+
+  local csv_args, csv_err = eval_mod.parse_input_args('42, "hello, world", true, null')
+  assert(not csv_err and csv_args, "parse_input_args csv failed: " .. tostring(csv_err))
+  assert_eq(csv_args[1], 42, "csv int")
+  assert_eq(csv_args[2], "hello, world", "csv quoted string")
+  assert_eq(csv_args[3], true, "csv bool")
+  assert_eq(csv_args[4], vim.NIL, "csv null")
+
+  -- eval.format_result unit tests: returned + mutatedStatics + captured_artifacts + trace
+  local ret_text = table.concat(eval_mod.format_result("Lcom/demo/Crypto;->decode(I)[B", {
+    status = "returned",
+    fuelUsed = 1234,
+    value = { type = "byte[]", length = 4, hex = "deadbeef" },
+    mutatedStatics = {
+      { field = "Lcom/demo/Crypto;->KEY:Ljava/lang/String;", value = { type = "String", value = "secret" } },
+    },
+    captured_artifacts = {
+      {
+        kind = "dynamic_dex",
+        path = "/data/user/0/app/cache/payload.dex",
+        size = 8,
+        head_hex = "6465780a30333500",
+        base64 = "ZGV4CjAzNQA=",
+      },
+    },
+    trace = {
+      { depth = 0, method = "Lcom/demo/Crypto;->decode(I)[B", args = "7", outcome = "returned byte[4]" },
+      { depth = 1, method = "Lcom/demo/Crypto;->xor([B)[B", args = "byte[4]", outcome = "returned byte[4]" },
+    },
+  }), "\n")
+  assert(ret_text:find("Status:   returned", 1, true), "format_result returned status")
+  assert(ret_text:find("Fuel:     1234", 1, true), "format_result fuel")
+  assert(ret_text:find("byte[4] hex=deadbeef", 1, true), "format_result byte[] value")
+  assert(ret_text:find("KEY:Ljava/lang/String; = \"secret\"", 1, true), "format_result mutatedStatics")
+  assert(ret_text:find("[1] dynamic_dex /data/user/0/app/cache/payload.dex (8 bytes, head=6465780a30333500)", 1, true), "format_result captured_artifacts")
+  assert(ret_text:find("[0] Lcom/demo/Crypto;->decode(I)[B (7) returned byte[4]", 1, true), "format_result trace depth 0")
+  assert(ret_text:find("[1] Lcom/demo/Crypto;->xor([B)[B (byte[4]) returned byte[4]", 1, true), "format_result trace depth 1")
+
+  -- dump_artifact base64 decode round-trip
+  local dump_dir = "/tmp/opencode/dexrs-eval-test-" .. tostring(vim.uv.hrtime())
+  local dumped_path, dump_err = eval_mod.dump_artifact({
+    kind = "dynamic_dex",
+    path = "/data/user/0/app/cache/payload.dex",
+    size = 8,
+    base64 = "ZGV4CjAzNQA=",
+  }, 1, dump_dir)
+  assert(not dump_err and dumped_path, "dump_artifact failed: " .. tostring(dump_err))
+  local fd = assert(vim.uv.fs_open(dumped_path, "r", 420), "open dumped artifact")
+  local raw_bytes = vim.uv.fs_read(fd, 16, 0)
+  vim.uv.fs_close(fd)
+  assert_eq(raw_bytes, "dex\n035\0", "dumped artifact decoded bytes")
+  pcall(vim.uv.fs_unlink, dumped_path)
+  pcall(vim.uv.fs_rmdir, dump_dir)
+
+  -- eval.format_result unit tests: threw + stackTrace + missing_env
+  local threw_text = table.concat(eval_mod.format_result("Lcom/demo/App;->init()V", {
+    status = "threw",
+    fuelUsed = 88,
+    threw = { class = "Ljava/lang/SecurityException;", message = "missing key" },
+    stackTrace = {
+      "com.demo.App.init(App.java:42)",
+      "com.demo.Main.start(Main.java:10)",
+    },
+    missing_env = {
+      {
+        kind = "method",
+        class = "Landroid/content/Context;",
+        name = "getPackageName",
+        descriptor = "()Ljava/lang/String;",
+        reason = "unmodelled framework method",
+        caller = "Lcom/demo/App;->init()V",
+        suggested_mock = "--mock Landroid/content/Context;->getPackageName()Ljava/lang/String;=com.demo",
+      },
+    },
+  }), "\n")
+  assert(threw_text:find("Status:   threw", 1, true), "format_result threw status")
+  assert(threw_text:find("Threw:    Ljava/lang/SecurityException;: missing key", 1, true), "format_result threw detail")
+  assert(threw_text:find("at com.demo.App.init(App.java:42)", 1, true), "format_result stackTrace")
+  assert(threw_text:find("[method] Landroid/content/Context;->getPackageName()Ljava/lang/String;", 1, true), "format_result missing_env member")
+  assert(threw_text:find("suggest: --mock Landroid/content/Context;->getPackageName()Ljava/lang/String;=com.demo", 1, true), "format_result missing_env suggest")
+
+  -- eval.format_result unit test: refused
+  local refused_text = table.concat(eval_mod.format_result("Lcom/demo/Loop;->spin()V", {
+    status = "refused",
+    fuelUsed = 500000,
+    refusal = "fuel budget exhausted (500000 steps)",
+  }), "\n")
+  assert(refused_text:find("Status:   refused", 1, true), "format_result refused status")
+  assert(refused_text:find("Refusal:  fuel budget exhausted (500000 steps)", 1, true), "format_result refusal text")
+
+  -- eval scratch buffer options & cmd_env check
+  local eval_buf = eval_mod.show_result("Lcom/demo/Loop;->spin()V", {
+    status = "refused",
+    fuelUsed = 500000,
+    refusal = "fuel budget exhausted",
+  })
+  assert_eq(vim.bo[eval_buf].buftype, "nofile", "eval scratch buftype")
+  assert_eq(vim.bo[eval_buf].bufhidden, "wipe", "eval scratch bufhidden")
+  assert_eq(vim.bo[eval_buf].modifiable, false, "eval scratch modifiable")
+  pcall(vim.api.nvim_win_close, 0, true)
+  local env = lsp.cmd_env()
+  assert(env == nil or type(env) == "table", "lsp.cmd_env must return table or nil")
 
   assert_eq(
     context.cache_project_root("/tmp/cache/v1/projects/0123456789abcdef/src/a/B.kt"),
@@ -69,9 +211,32 @@ function M.run(apk_path)
     assert(#(res_page.items or {}) > 0, "expected matching resources.arsc entry")
   end
 
+  -- Live LSP `dexrs/eval` smoke test: discover a real method via `workspace/symbol` and evaluate it
+  local syms = wait_request("workspace/symbol", { query = "toString" })
+  local eval_params = nil
+  local eval_label = nil
+  for _, sym in ipairs(syms or {}) do
+    if sym.kind == 6 and type(sym.containerName) == "string" and sym.containerName ~= "" and type(sym.name) == "string" then
+      local mname = sym.name:match("^([^%(]+)") or sym.name
+      if mname ~= "" and mname ~= "<init>" and mname ~= "<clinit>" then
+        eval_params = { class = sym.containerName, name = mname, maxFuel = 50000, useJdkHelper = false }
+        eval_label = sym.containerName .. "." .. mname
+        break
+      end
+    end
+  end
+  assert(eval_params ~= nil, "expected at least one method symbol for live dexrs/eval test")
+  local eval_res = wait_request("dexrs/eval", eval_params)
+  assert(
+    eval_res and (eval_res.status == "returned" or eval_res.status == "void" or eval_res.status == "threw" or eval_res.status == "refused"),
+    "unexpected live dexrs/eval response: " .. vim.inspect(eval_res)
+  )
+  local eval_lines = eval_mod.format_result(eval_label, eval_res)
+  assert(#eval_lines >= 4, "expected formatted eval output lines")
+
   print(string.format(
-    "dexrs.nvim live LSP tests passed (%s: %d classes, %d packages, %d resources)",
-    apk_path, open_res.classCount or 0, pkgs.total or 0, info.resourceCount or 0
+    "dexrs.nvim live LSP tests passed (%s: %d classes, %d packages, %d resources, eval %s -> %s)",
+    apk_path, open_res.classCount or 0, pkgs.total or 0, info.resourceCount or 0, eval_label, tostring(eval_res.status)
   ))
   return true
 end

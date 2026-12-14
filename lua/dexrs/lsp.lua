@@ -19,6 +19,42 @@ function M.dexrs_bin()
   return "dexrs"
 end
 
+--- Build subprocess environment overrides for `dexrs lsp`.
+--- Preserves `JAVA_HOME` & `RUNIDBG_CLI` when present in env, or auto-detects known local
+--- paths when executable on disk, then merges `config.options.env` and `config.options.lsp.env`.
+---@return table<string, string>?
+function M.cmd_env()
+  local env = {}
+  local java_home = vim.env.JAVA_HOME
+  if java_home and java_home ~= "" then
+    env.JAVA_HOME = java_home
+  elseif vim.fn.executable("/usr/lib/jvm/java-25-jbr-wayland/bin/java") == 1 then
+    env.JAVA_HOME = "/usr/lib/jvm/java-25-jbr-wayland"
+  end
+
+  local runidbg = vim.env.RUNIDBG_CLI
+  if runidbg and runidbg ~= "" then
+    env.RUNIDBG_CLI = runidbg
+  elseif vim.fn.executable("/opt/github/runidbg/target/release/runidbg-cli") == 1 then
+    env.RUNIDBG_CLI = "/opt/github/runidbg/target/release/runidbg-cli"
+  end
+
+  local top_env = config.options.env
+  if type(top_env) == "table" then
+    for k, v in pairs(top_env) do
+      if v ~= nil then env[k] = tostring(v) end
+    end
+  end
+  local lsp_env = config.options.lsp and config.options.lsp.env
+  if type(lsp_env) == "table" then
+    for k, v in pairs(lsp_env) do
+      if v ~= nil then env[k] = tostring(v) end
+    end
+  end
+
+  return next(env) ~= nil and env or nil
+end
+
 --- Detect a running `dexrs serve` LSP Unix socket when `lsp.socket` is `"auto"` or a path.
 ---@return string?
 function M.lsp_socket()
@@ -150,6 +186,7 @@ function M.commands()
   return {
     ["dexrs.smali"] = function(command) jump_and_run("smali", command.arguments) end,
     ["dexrs.ir"] = function(command) jump_and_run("ir", command.arguments) end,
+    ["dexrs.eval"] = function(command) jump_and_run("eval", command.arguments) end,
     ["dexrs.references"] = function(command) jump_and_run("references", command.arguments) end,
     ["dexrs.implementations"] = function(command) jump_and_run("implementations", command.arguments) end,
     ["dexrs.info"] = function(command) jump_and_run("status", command.arguments) end,
@@ -160,12 +197,15 @@ end
 function M.config()
   local opts = config.options.lsp or {}
   local dexrs_reload = opts.dexrs_reload ~= false
+  local cmd_env = M.cmd_env()
   return {
     cmd = function(dispatchers, cfg)
       local bin = M.dexrs_bin()
       local sock = M.lsp_socket()
+      local env = (cfg and cfg.cmd_env) or M.cmd_env()
+      local spawn_params = env and { env = env } or nil
       if sock then
-        return vim.lsp.rpc.start({ bin, "lsp", "--connect", sock }, dispatchers)
+        return vim.lsp.rpc.start({ bin, "lsp", "--connect", sock }, dispatchers, spawn_params)
       end
       local argv = { bin, "lsp" }
       if opts.export_all then
@@ -182,8 +222,9 @@ function M.config()
           end
         end
       end
-      return vim.lsp.rpc.start(argv, dispatchers)
+      return vim.lsp.rpc.start(argv, dispatchers, spawn_params)
     end,
+    cmd_env = cmd_env,
     filetypes = { "java", "kotlin" },
     root_dir = function(bufnr, on_dir)
       local name = vim.api.nvim_buf_get_name(bufnr)
@@ -403,6 +444,7 @@ function M.open_project(path, opts, cb)
   local client_id = vim.lsp.start({
     name = "dexrs",
     cmd = cmd,
+    cmd_env = M.cmd_env(),
     root_dir = vim.fn.isdirectory(abs) == 1 and abs or vim.fs.dirname(abs),
     init_options = vim.deepcopy(runtime_settings),
     settings = { dexrs = vim.deepcopy(runtime_settings) },

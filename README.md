@@ -1,14 +1,15 @@
 # dexrs.nvim
 
-Pure-Lua, zero-build Neovim frontend for [`dexrs lsp`](https://github.com/arsylk/dex-rs) (v0.2.0+).
+Pure-Lua, zero-build Neovim frontend for [`dexrs lsp`](https://github.com/arsylk/dex-rs) (v0.6.0+).
 
-Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with zero batch export: `dexrs lsp` indexes symbols, strings, constants, xrefs, `AndroidManifest.xml`, and `resources.arsc` in milliseconds and decompiles classes on demand to Kotlin or Java.
+Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with zero batch export: `dexrs lsp` indexes symbols, strings, constants, xrefs, `AndroidManifest.xml`, and `resources.arsc` in milliseconds, decompiles classes on demand to Kotlin or Java, and evaluates methods in the `dexrs-vm` sandbox (`dexrs/eval`).
 
 ## Requirements
 
 - Neovim `0.11+` (`vim.lsp.config` / `vim.lsp.enable`)
-- `dexrs` `v0.2.0+` on `$PATH` (or configured via `opts.dexrs`)
+- `dexrs` `v0.6.0+` on `$PATH` (or configured via `opts.dexrs`; older `v0.2.0+` servers work for navigation without `:Dexrs eval`)
 - Optional: [`snacks.nvim`](https://github.com/folke/snacks.nvim) for live streaming pickers (falls back cleanly to `vim.ui.select`)
+- Optional: JDK 17+ (`JAVA_HOME`) for stateful JVM helper calls and `runidbg-cli` (`RUNIDBG_CLI`) for native ARM64 JNI co-emulation in `:Dexrs eval`
 
 ## Installation (`lazy.nvim`)
 
@@ -51,6 +52,7 @@ Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with
 | `:Dexrs manifest` | View decoded binary `AndroidManifest.xml` (launchers, deep links, exported components, permissions) |
 | `:Dexrs smali` | Toggle source ↔ Smali at the exact instruction offset |
 | `:Dexrs ir` | View lifted SSA IR for the method at cursor |
+| `:Dexrs eval [flags] [method] [json]` | Evaluate method at cursor (or explicit descriptor) in the `dexrs-vm` sandbox (`<leader>de`); supports `--trace`, `--program-only`, `--runidbg`, `--device=<preset>`, `--fuel=<N>`, `--no-jdk-helper`. In the eval scratch view, press `d` to decode & dump captured artifacts (offering `:Dexrs open` for `dynamic_dex`) and `q` to close |
 | `:Dexrs view [java\|kotlin\|raw\|rename-short\|compose-plain]` | Preview current class with overrides in a scratch split |
 | `:Dexrs comment [text]` | Set or clear a persisted analyst comment (saved to `.dexrs-project.json`) |
 | `:Dexrs import-mappings [file]` | Import ProGuard / R8 / Tiny v2 / JOBF mappings |

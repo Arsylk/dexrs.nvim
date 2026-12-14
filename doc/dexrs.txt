@@ -1,4 +1,4 @@
-*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.2.0+)
+*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.6.0+)
 
 ==============================================================================
 CONTENTS                                                      *dexrs-contents*
@@ -10,12 +10,13 @@ CONTENTS                                                      *dexrs-contents*
 ==============================================================================
 1. OVERVIEW                                                            *dexrs*
 
-dexrs.nvim is a zero-build Lua frontend for `dexrs lsp` (Neovim 0.11+). It
-opens `.apk` and `.dex` files and unpacked APK directories on demand with no
-batch export, exposing native LSP 3.17 navigation plus reverse-engineering
-pickers (packages, presets, strings, constants, calls, call paths,
-resources.arsc, AndroidManifest.xml, Smali, SSA IR, scratch view overrides,
-persisted comments, and mapping import/export).
+dexrs.nvim is a zero-build Lua frontend for `dexrs lsp` (Neovim 0.11+,
+`dexrs` v0.6.0+). It opens `.apk` and `.dex` files and unpacked APK
+directories on demand with no batch export, exposing native LSP 3.17
+navigation, reverse-engineering pickers (packages, presets, strings,
+constants, calls, call paths, resources.arsc, AndroidManifest.xml, Smali,
+SSA IR, scratch view overrides, persisted comments, mapping import/export),
+and interactive sandbox method evaluation via `dexrs/eval`.
 
 ==============================================================================
 2. COMMANDS                                                   *dexrs-commands*
@@ -36,6 +37,21 @@ persisted comments, and mapping import/export).
 :Dexrs manifest                    View decoded binary `AndroidManifest.xml`.
 :Dexrs smali                       Toggle source <-> Smali at cursor.
 :Dexrs ir                          Show lifted SSA IR for method at cursor.
+:Dexrs eval [flags] [method] [json]
+                                   Evaluate method at cursor (default key
+                                   `<leader>de`) or explicit DEX descriptor in
+                                   `dexrs-vm` via LSP `dexrs/eval`. Prompts for
+                                   arguments (JSON array or comma-separated
+                                   scalars) when the method has parameters.
+                                   Flags: `--trace`, `--program-only`,
+                                   `--runidbg`, `--device=pixel8pro|pixel5|
+                                   s24ultra|xiaomi14`, `--fuel=<N>`,
+                                   `--no-jdk-helper`.
+                                   In the `dexrs://eval/...` scratch buffer:
+                                     `d`  decode & dump captured_artifacts
+                                          (offers `:Dexrs open` for
+                                          `dynamic_dex` payloads)
+                                     `q`  close the eval window
 :Dexrs view [mode]                 Scratch split (`java`|`kotlin`|`raw`|
                                    `rename-short`|`compose-plain`).
 :Dexrs comment [text]              Set or clear persisted analyst comment.
@@ -50,11 +66,13 @@ persisted comments, and mapping import/export).
 
 Call `require("dexrs").setup({ ... })`. Defaults live in `lua/dexrs/config.lua`:
   - `dexrs`         Path to `dexrs` binary (default `"dexrs"`).
+  - `env`           Optional env table merged into `dexrs lsp` subprocess env
+                    (preserves/auto-detects `JAVA_HOME` and `RUNIDBG_CLI`).
   - `readonly`      Keep decompiled buffers read-only (default `true`).
   - `lsp`           `{ enabled, socket = "auto", target = "kotlin",
                        dexrs_reload, inlay_hints, code_lens, diagnostics }`.
   - `prefix`        Buffer-local keymap prefix (default `"<leader>d"`).
-  - `keys`          Per-command suffix map under `prefix`.
+  - `keys`          Per-command suffix map under `prefix` (`eval = "e"`, …).
   - `picker`        `"snacks"`, `"select"`, or `nil` (auto).
   - `open_binary`   `"ask"` | `"lsp"` | `"off"` for `*.apk` / `*.dex`.
   - `open_dir`      `"open"` | `"ask"` | `"notify"` | `"off"`.
