@@ -48,6 +48,7 @@ M.defaults = {
     manifest = "M", -- decoded binary AndroidManifest.xml viewer
     comment = ";", -- set/clear persisted analyst comment
     fallbacks = "F", -- fallback methods picker
+    projects = "w", -- manage open projects (switch active default, reload, close)
     reload = "U", -- reload project & sync .dexrs-project.json
     status = "i", -- show project status
   },

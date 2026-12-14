@@ -7,6 +7,13 @@ local function assert_eq(got, want, label)
   end
 end
 
+local function find_by_field(list, field, value)
+  for _, item in ipairs(list or {}) do
+    if item[field] == value then return item end
+  end
+  return nil
+end
+
 local function wait_request(method, params, timeout_ms)
   local lsp = require("dexrs.lsp")
   local done, out_res, out_err = false, nil, nil
@@ -28,17 +35,24 @@ function M.run(apk_path)
   assert(type(dexrs.run) == "function", "dexrs.run missing")
   assert(type(dexrs.complete) == "function", "dexrs.complete missing")
   assert_eq(config.defaults.keys.eval, "e", "default eval key")
+  assert_eq(config.defaults.keys.projects, "w", "default projects key")
   assert(type(lsp.commands()["dexrs.eval"]) == "function", "missing dexrs.eval LSP command")
 
   local completions = dexrs.complete("", "Dexrs ", 6)
   assert(vim.tbl_contains(completions, "open"), "missing :Dexrs open")
   assert(vim.tbl_contains(completions, "open-form"), "missing :Dexrs open-form")
+  assert(vim.tbl_contains(completions, "projects"), "missing :Dexrs projects")
+  assert(vim.tbl_contains(completions, "use"), "missing :Dexrs use")
+  assert(vim.tbl_contains(completions, "close"), "missing :Dexrs close")
   assert(vim.tbl_contains(completions, "packages"), "missing :Dexrs packages")
   assert(vim.tbl_contains(completions, "resources"), "missing :Dexrs resources")
   assert(vim.tbl_contains(completions, "manifest"), "missing :Dexrs manifest")
   assert(vim.tbl_contains(completions, "smali"), "missing :Dexrs smali")
   assert(vim.tbl_contains(completions, "ir"), "missing :Dexrs ir")
   assert(vim.tbl_contains(completions, "eval"), "missing :Dexrs eval")
+
+  local close_comp = dexrs.complete("", "Dexrs close ", 12)
+  assert(vim.tbl_contains(close_comp, "all"), "missing 'all' completion for :Dexrs close")
 
   local eval_flags = dexrs.complete("--", "Dexrs eval --", 13)
   assert(vim.tbl_contains(eval_flags, "--trace"), "missing --trace completion")
@@ -189,63 +203,131 @@ function M.run(apk_path)
     return true
   end
 
-  local opened, open_res, open_err = false, nil, nil
-  lsp.open_project(apk_path, { target = "kotlin" }, function(res, err)
-    open_res, open_err, opened = res, err, true
-  end)
-  assert(vim.wait(15000, function() return opened end, 25), "timeout opening " .. apk_path)
-  assert(not open_err and open_res, "open_project failed: " .. tostring(open_err))
-  assert((open_res.classCount or 0) > 0, "expected >0 classes")
+  local prev_sock = config.options.lsp.socket
+  config.options.lsp.socket = false
+  local ok_live, err_live = pcall(function()
+    local opened, open_res, open_err = false, nil, nil
+    lsp.open_project(apk_path, { target = "kotlin" }, function(res, err)
+      open_res, open_err, opened = res, err, true
+    end)
+    assert(vim.wait(15000, function() return opened end, 25), "timeout opening " .. apk_path)
+    assert(not open_err and open_res, "open_project failed: " .. tostring(open_err))
+    assert((open_res.classCount or 0) > 0, "expected >0 classes")
+    local p1_id = open_res.projectId or open_res.id
+    assert(type(p1_id) == "string" and p1_id ~= "", "open_project missing projectId")
+    assert_eq(lsp.active_project_id(), p1_id, "active_project_id after opening project 1")
 
-  local info = wait_request("dexrs/info", {})
-  assert(type(info.resourceCount) == "number", "dexrs/info missing resourceCount")
+    local info = wait_request("dexrs/info", {})
+    assert(type(info.resourceCount) == "number", "dexrs/info missing resourceCount")
 
-  local pkgs = wait_request("dexrs/listPackages", { limit = 20 })
-  assert(#(pkgs.packages or {}) > 0, "expected >0 packages")
+    local pkgs = wait_request("dexrs/listPackages", { limit = 20 })
+    assert(#(pkgs.packages or {}) > 0, "expected >0 packages")
 
-  local manifest = wait_request("dexrs/manifest", {})
-  assert(manifest.manifest ~= nil, "expected manifest")
+    local manifest = wait_request("dexrs/manifest", {})
+    assert(manifest.manifest ~= nil, "expected manifest")
 
-  if info.resourceCount > 0 then
-    local res_page = wait_request("dexrs/searchResources", { query = "app_name", limit = 5 })
-    assert(#(res_page.items or {}) > 0, "expected matching resources.arsc entry")
-  end
+    if info.resourceCount > 0 then
+      local res_page = wait_request("dexrs/searchResources", { query = "app_name", limit = 5 })
+      assert(#(res_page.items or {}) > 0, "expected matching resources.arsc entry")
+    end
 
-  -- Live LSP `dexrs/eval` smoke test: discover a real method via `workspace/symbol` and evaluate it
-  local syms = wait_request("workspace/symbol", { query = "toString" })
-  local eval_params = nil
-  local eval_label = nil
-  for _, sym in ipairs(syms or {}) do
-    if sym.kind == 6 and type(sym.containerName) == "string" and sym.containerName ~= "" and type(sym.name) == "string" then
-      local mname = sym.name:match("^([^%(]+)") or sym.name
-      if mname ~= "" and mname ~= "<init>" and mname ~= "<clinit>" then
-        eval_params = { class = sym.containerName, name = mname, maxFuel = 50000, useJdkHelper = false }
-        eval_label = sym.containerName .. "." .. mname
-        break
+    -- Live LSP `dexrs/eval` smoke test: discover a real method via `workspace/symbol` and evaluate it
+    local syms = wait_request("workspace/symbol", { query = "toString" })
+    local eval_params = nil
+    local eval_label = nil
+    for _, sym in ipairs(syms or {}) do
+      if sym.kind == 6 and type(sym.containerName) == "string" and sym.containerName ~= "" and type(sym.name) == "string" then
+        local mname = sym.name:match("^([^%(]+)") or sym.name
+        if mname ~= "" and mname ~= "<init>" and mname ~= "<clinit>" then
+          eval_params = { class = sym.containerName, name = mname, maxFuel = 50000, useJdkHelper = false }
+          eval_label = sym.containerName .. "." .. mname
+          break
+        end
       end
     end
-  end
-  assert(eval_params ~= nil, "expected at least one method symbol for live dexrs/eval test")
-  local eval_res = wait_request("dexrs/eval", eval_params)
-  assert(
-    eval_res and (eval_res.status == "returned" or eval_res.status == "void" or eval_res.status == "threw" or eval_res.status == "refused"),
-    "unexpected live dexrs/eval response: " .. vim.inspect(eval_res)
-  )
-  local eval_lines = eval_mod.format_result(eval_label, eval_res)
-  assert(#eval_lines >= 4, "expected formatted eval output lines")
+    assert(eval_params ~= nil, "expected at least one method symbol for live dexrs/eval test")
+    local eval_res = wait_request("dexrs/eval", eval_params)
+    assert(
+      eval_res and (eval_res.status == "returned" or eval_res.status == "void" or eval_res.status == "threw" or eval_res.status == "refused"),
+      "unexpected live dexrs/eval response: " .. vim.inspect(eval_res)
+    )
+    local eval_lines = eval_mod.format_result(eval_label, eval_res)
+    assert(#eval_lines >= 4, "expected formatted eval output lines")
 
-  print(string.format(
-    "dexrs.nvim live LSP tests passed (%s: %d classes, %d packages, %d resources, eval %s -> %s)",
-    apk_path, open_res.classCount or 0, pkgs.total or 0, info.resourceCount or 0, eval_label, tostring(eval_res.status)
-  ))
+    -- Multi-project management live E2E test: open a second DEX alongside `apk_path`
+    local second_dex = "/opt/github/dex-rs/fixtures/dex/java-naming.dex"
+    assert(vim.fn.filereadable(second_dex) == 1, "missing second fixture DEX: " .. second_dex)
+    local opened2, open_res2, open_err2 = false, nil, nil
+    lsp.open_project(second_dex, { target = "java" }, function(res, err)
+      open_res2, open_err2, opened2 = res, err, true
+    end)
+    assert(vim.wait(15000, function() return opened2 end, 25), "timeout opening " .. second_dex)
+    assert(not open_err2 and open_res2, "open_project (2nd) failed: " .. tostring(open_err2))
+    local p2_id = open_res2.projectId or open_res2.id
+    assert(type(p2_id) == "string" and p2_id ~= "" and p2_id ~= p1_id, "expected distinct projectId for 2nd project")
+
+    local function wait_list_projects()
+      local done, projs, perr = false, nil, nil
+      lsp.list_projects(function(list, err)
+        projs, perr, done = list, err, true
+      end)
+      assert(vim.wait(10000, function() return done end, 25), "timeout waiting for lsp.list_projects")
+      assert(not perr and type(projs) == "table", "lsp.list_projects failed: " .. tostring(perr))
+      return projs
+    end
+
+    local projs2 = wait_list_projects()
+    assert(#projs2 >= 2, "expected >=2 open projects, got " .. tostring(#projs2))
+    assert_eq(lsp.active_project_id(), p2_id, "active project should be newly opened 2nd project")
+
+    local use_comp = dexrs.complete("", "Dexrs use ", 10)
+    assert(vim.tbl_contains(use_comp, p1_id), "expected p1_id in :Dexrs use completions")
+    assert(vim.tbl_contains(use_comp, p2_id), "expected p2_id in :Dexrs use completions")
+
+    -- Switch active default back to project 1 and verify `dexrs/status` auto-injects p1_id
+    local p1_entry = find_by_field(projs2, "projectId", p1_id) or open_res
+    local p2_entry = find_by_field(projs2, "projectId", p2_id) or open_res2
+    lsp.set_active_project(p1_id, p1_entry)
+    local st1 = wait_request("dexrs/status", {})
+    local st1_pid = st1.projectId or (st1.summary and st1.summary.projectId)
+    assert_eq(st1_pid, p1_id, "dexrs/status must route to active project 1 without explicit projectId")
+
+    -- Switch active default to project 2 and verify `dexrs/status` auto-injects p2_id
+    lsp.set_active_project(p2_id, p2_entry)
+    local st2 = wait_request("dexrs/status", {})
+    local st2_pid = st2.projectId or (st2.summary and st2.summary.projectId)
+    assert_eq(st2_pid, p2_id, "dexrs/status must route to active project 2 without explicit projectId")
+
+    -- Close project 2 and verify active_project_id smoothly falls back to project 1
+    local closed2, close_res2, close_err2 = false, nil, nil
+    lsp.close_project(p2_id, function(res, err)
+      close_res2, close_err2, closed2 = res, err, true
+    end)
+    assert(vim.wait(10000, function() return closed2 end, 25), "timeout waiting for lsp.close_project")
+    assert(not close_err2 and close_res2, "lsp.close_project failed: " .. tostring(close_err2))
+    assert_eq(lsp.active_project_id(), p1_id, "active_project_id must switch back to p1 after closing p2")
+
+    local projs_after = wait_list_projects()
+    assert_eq(#projs_after, 1, "list_projects should have 1 project remaining after closing p2")
+    assert_eq(projs_after[1].projectId or projs_after[1].id, p1_id, "remaining project must be p1")
+
+    print(string.format(
+      "dexrs.nvim live LSP tests passed (%s: %d classes, %d packages, %d resources, eval %s -> %s, multi-project switch/close OK)",
+      apk_path, open_res.classCount or 0, pkgs.total or 0, info.resourceCount or 0, eval_label, tostring(eval_res.status)
+    ))
+  end)
+
+  config.options.lsp.socket = prev_sock
+  for _, c in ipairs(vim.lsp.get_clients({ name = "dexrs" })) do
+    c:stop(true)
+  end
+  vim.wait(1000, function() return #vim.lsp.get_clients({ name = "dexrs" }) == 0 end, 20)
+  lsp.set_active_project(nil)
+
+  if not ok_live then
+    error(err_live)
+  end
   return true
-end
-
-local function find_by_field(list, field, value)
-  for _, item in ipairs(list or {}) do
-    if item[field] == value then return item end
-  end
-  return nil
 end
 
 function M.run_form_tests()

@@ -1,4 +1,4 @@
-*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.6.0+)
+*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.8.0+)
 
 ==============================================================================
 CONTENTS                                                      *dexrs-contents*
@@ -11,7 +11,7 @@ CONTENTS                                                      *dexrs-contents*
 1. OVERVIEW                                                            *dexrs*
 
 dexrs.nvim is a zero-build Lua frontend for `dexrs lsp` (Neovim 0.11+,
-`dexrs` v0.6.0+). It opens `.apk` and `.dex` files and unpacked APK
+`dexrs` v0.8.0+). It opens `.apk` and `.dex` files and unpacked APK
 directories on demand with no batch export, exposing native LSP 3.17
 navigation, reverse-engineering pickers (packages, presets, strings,
 constants, calls, call paths, resources.arsc, AndroidManifest.xml, Smali,
@@ -23,6 +23,18 @@ and interactive sandbox method evaluation via `dexrs/eval`.
 
                                                                       *:Dexrs*
 :Dexrs open [path] [kotlin|java]   Open APK/DEX/dir live in `dexrs lsp`.
+:Dexrs projects                    Manage open projects (default key
+                                   `<leader>dw`). Picker keybinds:
+                                     `<CR>`       switch active default project
+                                     `<C-x>`/`d`  close selected project
+                                     `<C-r>`      reload selected project
+                                     `<C-o>`      open another project
+:Dexrs use [id|name]               Switch active default project by projectId
+                                   prefix or name (opens picker if omitted).
+:Dexrs close [id|name|all]         Close an open project: `all` closes every
+                                   open project; explicit id/name closes that
+                                   project; omitted closes the single open
+                                   project or opens the close picker.
 :Dexrs packages [prefix]           Browse package tree & toggle filters.
 :Dexrs presets                     Toggle built-in package filter presets.
 :Dexrs exclude [pkg]               Exclude a package prefix.
@@ -72,7 +84,8 @@ Call `require("dexrs").setup({ ... })`. Defaults live in `lua/dexrs/config.lua`:
   - `lsp`           `{ enabled, socket = "auto", target = "kotlin",
                        dexrs_reload, inlay_hints, code_lens, diagnostics }`.
   - `prefix`        Buffer-local keymap prefix (default `"<leader>d"`).
-  - `keys`          Per-command suffix map under `prefix` (`eval = "e"`, …).
+  - `keys`          Per-command suffix map under `prefix` (`projects = "w"`,
+                    `eval = "e"`, …).
   - `picker`        `"snacks"`, `"select"`, or `nil` (auto).
   - `open_binary`   `"ask"` | `"lsp"` | `"off"` for `*.apk` / `*.dex`.
   - `open_dir`      `"open"` | `"ask"` | `"notify"` | `"off"`.

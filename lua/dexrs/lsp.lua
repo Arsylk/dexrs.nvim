@@ -5,6 +5,120 @@ local util = require("dexrs.util")
 local M = {}
 
 local configured = false
+local active_project_id = nil
+local active_project_summary = nil
+local known_projects = {}
+local known_projects_by_id = {}
+
+---@param summary any
+---@return string?
+local function project_id_of(summary)
+  if type(summary) ~= "table" then return nil end
+  local pid = summary.projectId or summary.id
+  if type(pid) == "string" and pid ~= "" then
+    return pid
+  end
+  return nil
+end
+
+local function reset_project_state()
+  active_project_id = nil
+  active_project_summary = nil
+  known_projects = {}
+  known_projects_by_id = {}
+end
+
+---@param id string
+---@param summary table
+local function upsert_known_project(id, summary)
+  known_projects_by_id[id] = summary
+  for i, p in ipairs(known_projects) do
+    if project_id_of(p) == id then
+      known_projects[i] = summary
+      return
+    end
+  end
+  known_projects[#known_projects + 1] = summary
+end
+
+---@param projects table[]
+local function sync_known_projects(projects)
+  known_projects = {}
+  known_projects_by_id = {}
+  for _, p in ipairs(projects or {}) do
+    if type(p) == "table" then
+      local pid = project_id_of(p)
+      known_projects[#known_projects + 1] = p
+      if pid then
+        known_projects_by_id[pid] = p
+      end
+    end
+  end
+
+  if active_project_id then
+    local found = known_projects_by_id[active_project_id]
+    if found then
+      active_project_summary = found
+    elseif #known_projects > 0 then
+      active_project_id = project_id_of(known_projects[1])
+      active_project_summary = known_projects[1]
+    else
+      active_project_id = nil
+      active_project_summary = nil
+    end
+  elseif #known_projects > 0 then
+    active_project_id = project_id_of(known_projects[1])
+    active_project_summary = known_projects[1]
+  end
+end
+
+--- Return the currently active default project (`{ id, name, summary }`) or `nil`.
+---@return { id: string, name: string, summary: table? }?
+function M.active_project()
+  if not active_project_id then return nil end
+  local summary = active_project_summary or known_projects_by_id[active_project_id]
+  local name = (type(summary) == "table" and type(summary.name) == "string" and summary.name ~= "")
+      and summary.name
+    or (type(summary) == "table" and type(summary.inputPath) == "string" and summary.inputPath ~= "" and vim.fs.basename(summary.inputPath))
+    or active_project_id
+  return {
+    id = active_project_id,
+    name = name,
+    summary = summary,
+  }
+end
+
+--- Return the active default `projectId`, or `nil` if none is selected.
+---@return string?
+function M.active_project_id()
+  return active_project_id
+end
+
+--- Return cached project summaries from the latest `list_projects` / `open_project`.
+---@return table[]
+function M.known_projects()
+  return vim.deepcopy(known_projects)
+end
+
+--- Set (or clear when `id == nil`) the active default project for project-scoped `dexrs/*` requests.
+---@param id? string
+---@param summary? table
+---@return { id: string, name: string, summary: table? }?
+function M.set_active_project(id, summary)
+  if id == nil or id == "" then
+    active_project_id = nil
+    active_project_summary = nil
+    return nil
+  end
+  active_project_id = id
+  if type(summary) == "table" then
+    active_project_summary = summary
+    upsert_known_project(id, summary)
+  else
+    active_project_summary = known_projects_by_id[id]
+  end
+  return M.active_project()
+end
 
 --- Resolve the `dexrs` executable path.
 ---@return string
@@ -293,6 +407,8 @@ local function strip_vim_nil(v)
 end
 
 --- Send any LSP request to an active `dexrs` client.
+--- Automatically injects `projectId = active_project_id` on project-scoped `dexrs/*` requests
+--- unless `textDocument`, `projectId`, or `project_id` is already supplied.
 ---@param root? string
 ---@param method string
 ---@param params? table
@@ -305,7 +421,20 @@ function M.request(root, method, params, cb, buf)
     if cb then cb(nil, "No active dexrs LSP client (use :Dexrs open <apk>)") end
     return false
   end
-  c:request(method, params or {}, function(err, result)
+  local req_params = params and vim.deepcopy(params) or {}
+  if
+    type(method) == "string"
+    and vim.startswith(method, "dexrs/")
+    and method ~= "dexrs/openProject"
+    and method ~= "dexrs/listProjects"
+    and req_params.textDocument == nil
+    and req_params.projectId == nil
+    and req_params.project_id == nil
+    and active_project_id ~= nil
+  then
+    req_params.projectId = active_project_id
+  end
+  c:request(method, req_params, function(err, result)
     if err then
       if cb then cb(nil, err.message or tostring(err)) end
     else
@@ -315,12 +444,112 @@ function M.request(root, method, params, cb, buf)
   return true
 end
 
---- Helper: optionally run `dexrs/importMappings` after project open succeeds, then invoke `cb`.
+--- Fetch all open projects from `dexrs lsp`, refresh cached summaries, keep `active_project_id`
+--- valid (auto-clearing if none remain, or auto-selecting the first open project if none is set),
+--- and invoke `cb(projects, err)`.
+---@param cb? fun(projects: table[]?, err?: string)
+---@return boolean
+function M.list_projects(cb)
+  if not M.get_client(nil, nil) then
+    reset_project_state()
+  end
+  return M.request(nil, "dexrs/listProjects", {}, function(res, err)
+    if err then
+      if cb then cb(nil, err) end
+      return
+    end
+    local projects = (type(res) == "table" and type(res.projects) == "table") and res.projects or {}
+    sync_known_projects(projects)
+    if cb then cb(projects, nil) end
+  end)
+end
+
+--- Close a single open project by `projectId` and refresh cached project state so the active
+--- default smoothly switches to the next open project (or `nil` if none remain).
+---@param pid string
+---@param cb? fun(res: table?, err?: string)
+---@return boolean
+function M.close_project(pid, cb)
+  if type(pid) ~= "string" or pid == "" then
+    if cb then cb(nil, "projectId is required") end
+    return false
+  end
+  return M.request(nil, "dexrs/closeProject", { projectId = pid }, function(res, err)
+    if err then
+      if cb then cb(nil, err) end
+      return
+    end
+    known_projects_by_id[pid] = nil
+    for i = #known_projects, 1, -1 do
+      if project_id_of(known_projects[i]) == pid then
+        table.remove(known_projects, i)
+      end
+    end
+    if active_project_id == pid then
+      active_project_id = nil
+      active_project_summary = nil
+    end
+    M.list_projects(function()
+      if cb then cb(res, nil) end
+    end)
+  end)
+end
+
+--- Close every currently open project in sequence and clear active project state.
+---@param cb? fun(count: integer, err?: string)
+---@return boolean
+function M.close_all_projects(cb)
+  return M.list_projects(function(projects, err)
+    if err then
+      if cb then cb(0, err) end
+      return
+    end
+    local ids = {}
+    for _, p in ipairs(projects or {}) do
+      local pid = project_id_of(p)
+      if pid then ids[#ids + 1] = pid end
+    end
+    if #ids == 0 then
+      reset_project_state()
+      if cb then cb(0, nil) end
+      return
+    end
+    local closed_count = 0
+    local first_err = nil
+    local function step(idx)
+      if idx > #ids then
+        reset_project_state()
+        M.list_projects(function()
+          if cb then cb(closed_count, first_err) end
+        end)
+        return
+      end
+      M.request(nil, "dexrs/closeProject", { projectId = ids[idx] }, function(_, cerr)
+        if cerr then
+          first_err = first_err or cerr
+        else
+          closed_count = closed_count + 1
+        end
+        step(idx + 1)
+      end)
+    end
+    step(1)
+  end)
+end
+
+--- Helper: set active project and optionally run `dexrs/importMappings` after project open
+--- succeeds, then invoke `cb`.
 ---@param client vim.lsp.Client
 ---@param summary table?
 ---@param mapping_file? string
 ---@param cb? fun(summary: table?, err?: string)
 local function finish_open(client, summary, mapping_file, cb)
+  if type(summary) == "table" then
+    local pid = project_id_of(summary)
+    if pid then
+      M.set_active_project(pid, summary)
+    end
+  end
   local map_raw = type(mapping_file) == "string" and vim.trim(mapping_file) or ""
   if map_raw == "" then
     if cb then cb(summary, nil) end
@@ -468,6 +697,9 @@ function M.open_project(path, opts, cb)
     end,
     on_exit = function(code, signal)
       vim.schedule(function()
+        if #vim.lsp.get_clients({ name = "dexrs" }) == 0 then
+          reset_project_state()
+        end
         if not settled then
           done(nil, string.format("dexrs lsp exited with code %s (signal %s)", tostring(code), tostring(signal)))
         end
@@ -480,8 +712,26 @@ function M.open_project(path, opts, cb)
 end
 
 --- Reload project on active client (re-checks input mtime/SHA-256 and syncs `.dexrs-project.json`).
-function M.reload_project(root, cb)
-  return M.request(root, "dexrs/reloadProject", {}, cb)
+---@param root? string
+---@param cb? fun(result: any, err?: string)
+---@param pid? string
+function M.reload_project(root, cb, pid)
+  local params = {}
+  if type(pid) == "string" and pid ~= "" then
+    params.projectId = pid
+  end
+  return M.request(root, "dexrs/reloadProject", params, function(res, err)
+    if not err and type(res) == "table" then
+      local rpid = project_id_of(res)
+      if rpid then
+        upsert_known_project(rpid, res)
+        if active_project_id == rpid then
+          active_project_summary = res
+        end
+      end
+    end
+    if cb then cb(res, err) end
+  end)
 end
 
 function M.is_configured()

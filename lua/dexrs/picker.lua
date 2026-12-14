@@ -14,14 +14,46 @@ end
 
 local last_src_root = nil
 
+--- Best-effort map from a DEX descriptor (`Lpkg/Cls$Inner;->...`) to an already-exported file
+--- under `src_root`, enabling instant Snacks file previews without triggering decompilation.
+---@param src_root? string
+---@param descriptor? string
+---@return string?
+local function exported_file_for_descriptor(src_root, descriptor)
+  if not src_root or src_root == "" or not descriptor or descriptor == "" then return nil end
+  local cls = descriptor:match("^L([^;]+);")
+  if not cls then return nil end
+  local pkg, simple = cls:match("^(.*)/([^/]+)$")
+  local top = (simple or cls):match("^([^$]+)") or (simple or cls)
+  local stem = pkg and (pkg .. "/" .. top) or top
+  for _, ext in ipairs({ ".kt", ".java" }) do
+    local cand = vim.fs.joinpath(src_root, stem .. ext)
+    if vim.uv.fs_stat(cand) then
+      return cand
+    end
+  end
+  return nil
+end
+
+---@return string?
+local function active_src_root()
+  local active = lsp.active_project()
+  local root = active and active.summary and active.summary.srcRoot
+  if type(root) == "string" and root ~= "" then
+    return root
+  end
+  return last_src_root
+end
+
 --- Smart previewer for Dexrs Snacks pickers: uses Snacks' built-in file preview whenever the
 --- target file has been materialized on disk (e.g. via `export_all = true` or prior open),
 --- and otherwise shows a clean summary instead of a missing-file error.
 local function dexrs_preview(ctx)
   local item = ctx.item
   if item then
-    if not item.file and item.descriptor and last_src_root then
-      local found = exported_file_for_descriptor(last_src_root, item.descriptor)
+    local src_root = active_src_root()
+    if not item.file and item.descriptor and src_root then
+      local found = exported_file_for_descriptor(src_root, item.descriptor)
       if found then
         item.file = found
       end
@@ -65,27 +97,6 @@ local function pick(picker, opts, tag)
   return picker.pick(opts)
 end
 
---- Best-effort map from a DEX descriptor (`Lpkg/Cls$Inner;->...`) to an already-exported file
---- under `src_root`, enabling instant Snacks file previews without triggering decompilation.
----@param src_root? string
----@param descriptor? string
----@return string?
-local function exported_file_for_descriptor(src_root, descriptor)
-  if not src_root or src_root == "" or not descriptor or descriptor == "" then return nil end
-  local cls = descriptor:match("^L([^;]+);")
-  if not cls then return nil end
-  local pkg, simple = cls:match("^(.*)/([^/]+)$")
-  local top = (simple or cls):match("^([^$]+)") or (simple or cls)
-  local stem = pkg and (pkg .. "/" .. top) or top
-  for _, ext in ipairs({ ".kt", ".java" }) do
-    local cand = vim.fs.joinpath(src_root, stem .. ext)
-    if vim.uv.fs_stat(cand) then
-      return cand
-    end
-  end
-  return nil
-end
-
 --- Fetch the active project's materialized `srcRoot` directory (async).
 ---@param cb fun(src_root?: string, status?: table)
 function M.with_src_root(cb)
@@ -102,14 +113,17 @@ end
 
 --- Browse all exported files under `srcRoot` using Snacks `files` (or `:edit <srcRoot>` fallback).
 function M.files()
-  M.with_src_root(function(src_root)
+  M.with_src_root(function(src_root, st)
     if not src_root or src_root == "" then
       return util.notify("No active dexrs project (run :Dexrs open <apk>)", vim.log.levels.WARN)
     end
     vim.fn.mkdir(src_root, "p")
+    local summary = st and (st.summary or st)
+    local proj_name = (summary and summary.name) or (lsp.active_project() and lsp.active_project().name)
+    local title = proj_name and ("Dexrs exported files [" .. proj_name .. "]") or "Dexrs exported files"
     local picker = snacks()
     if picker and picker.files then
-      picker.files({ cwd = src_root, title = "Dexrs exported files" })
+      picker.files({ cwd = src_root, title = title })
     else
       vim.cmd.edit(vim.fn.fnameescape(src_root))
     end
@@ -119,17 +133,20 @@ end
 --- Live-grep across all exported files under `srcRoot` using Snacks `grep`.
 ---@param initial_query? string
 function M.grep(initial_query)
-  M.with_src_root(function(src_root)
+  M.with_src_root(function(src_root, st)
     if not src_root or src_root == "" then
       return util.notify("No active dexrs project (run :Dexrs open <apk>)", vim.log.levels.WARN)
     end
     vim.fn.mkdir(src_root, "p")
+    local summary = st and (st.summary or st)
+    local proj_name = (summary and summary.name) or (lsp.active_project() and lsp.active_project().name)
+    local title = proj_name and ("Dexrs grep [" .. proj_name .. "]") or "Dexrs grep (exported src/)"
     local picker = snacks()
     if picker and picker.grep then
       picker.grep({
         cwd = src_root,
         search = (initial_query and initial_query ~= "") and initial_query or nil,
-        title = "Dexrs grep (exported src/)",
+        title = title,
       })
     else
       util.notify("Snacks picker is required for :Dexrs grep (exported dir: " .. src_root .. ")", vim.log.levels.INFO)
@@ -153,6 +170,32 @@ local function jump_lsp_location(loc, tag)
   }, nil, tag)
 end
 
+--- Best-effort extract the owning `projectId` of an LSP `WorkspaceSymbol`.
+---@param sym table
+---@param known_list? table[]
+---@return string?
+local function symbol_project_id(sym, known_list)
+  if type(sym) ~= "table" then return nil end
+  if type(sym.data) == "table" then
+    local dpid = sym.data.projectId or sym.data.project_id
+    if type(dpid) == "string" and dpid ~= "" then return dpid end
+  end
+  local uri = sym.location and sym.location.uri
+  if type(uri) ~= "string" or uri == "" then return nil end
+  local fname = vim.uri_to_fname(uri)
+  local proj_root = context.cache_project_root(fname)
+  if proj_root then
+    return vim.fs.basename(proj_root)
+  end
+  for _, p in ipairs(known_list or {}) do
+    local sroot = p.srcRoot
+    if type(sroot) == "string" and sroot ~= "" and vim.startswith(fname, sroot) then
+      return p.projectId or p.id
+    end
+  end
+  return nil
+end
+
 --- Resolve a DEX class or method descriptor to a materialized location and jump to it.
 ---@param descriptor string
 ---@param tag? string
@@ -168,12 +211,21 @@ function M.jump_to_descriptor(descriptor, tag)
       end
       return util.notify("Could not resolve symbol: " .. descriptor, vim.log.levels.WARN)
     end
+    local active_id = lsp.active_project_id()
+    local known = lsp.known_projects()
     local chosen = syms[1]
+    local fallback_with_loc = nil
     for _, s in ipairs(syms) do
-      if s.location and s.location.uri then
+      local has_loc = s.location and s.location.uri
+      if active_id and symbol_project_id(s, known) == active_id then
         chosen = s
-        break
+        if has_loc then break end
+      elseif has_loc and not fallback_with_loc then
+        fallback_with_loc = s
       end
+    end
+    if not (active_id and symbol_project_id(chosen, known) == active_id) and fallback_with_loc then
+      chosen = fallback_with_loc
     end
     lsp.request(nil, "workspaceSymbol/resolve", chosen, function(resolved, rerr)
       if rerr or not resolved or not resolved.location then
@@ -213,7 +265,20 @@ function M.symbols(kind, initial_query)
     end
     lsp.request(nil, "workspace/symbol", { query = lsp_query }, function(syms, err)
       if err then return util.notify(err, vim.log.levels.ERROR) end
-      local items = {}
+      local active_id = lsp.active_project_id()
+      local known = lsp.known_projects()
+      local multi = #known > 1
+      local proj_names = {}
+      for _, p in ipairs(known) do
+        local pid = p.projectId or p.id
+        if pid then
+          proj_names[pid] = (p.name and p.name ~= "") and p.name
+            or (p.inputPath and vim.fs.basename(p.inputPath))
+            or pid:sub(1, 8)
+        end
+      end
+      local active_items = {}
+      local other_items = {}
       for _, s in ipairs(syms or {}) do
         if not allow or allow[s.kind] then
           local ktag = KIND_TAG[s.kind] or "sym"
@@ -234,8 +299,13 @@ function M.symbols(kind, initial_query)
               pos = { line, col }
             end
           end
-          items[#items + 1] = {
-            text = string.format("[%s] %s%s", ktag, s.name or "", container),
+          local spid = symbol_project_id(s, known)
+          local ptag = ""
+          if multi and spid then
+            ptag = "  [" .. (proj_names[spid] or spid:sub(1, 8)) .. "]"
+          end
+          local entry = {
+            text = string.format("[%s] %s%s%s", ktag, s.name or "", container, ptag),
             file = file,
             pos = pos,
             descriptor = (s.data and s.data.descriptor) or nil,
@@ -252,7 +322,16 @@ function M.symbols(kind, initial_query)
               end)
             end,
           }
+          if multi and active_id and spid == active_id then
+            active_items[#active_items + 1] = entry
+          else
+            other_items[#other_items + 1] = entry
+          end
         end
+      end
+      local items = active_items
+      for _, it in ipairs(other_items) do
+        items[#items + 1] = it
       end
       if #items == 0 then
         return util.notify("No matching " .. kind .. (query ~= "" and (" for `" .. query .. "`") or ""))
@@ -744,6 +823,145 @@ function M.resources(query, type_filter)
   else
     vim.ui.input({ prompt = "Search resources.arsc (name, @type/name, or value; empty = all): " }, run)
   end
+end
+
+--- Interactive multi-project picker (`dexrs/listProjects`).
+--- Supports switching the active default project (`<CR>`), closing (`<C-x>` / `d`),
+--- reloading (`<C-r>`), and opening an additional project (`<C-o>`).
+---@param opts? { action?: 'switch'|'close' }
+function M.projects(opts)
+  opts = opts or {}
+  local is_close_mode = opts.action == "close"
+  lsp.list_projects(function(projects, err)
+    if err then return util.notify(err, vim.log.levels.ERROR) end
+    if not projects or #projects == 0 then
+      return util.notify("No open dexrs projects (run :Dexrs open <apk>)")
+    end
+
+    local active_id = lsp.active_project_id()
+    local items = {}
+    for _, p in ipairs(projects) do
+      local pid = p.projectId or p.id or ""
+      local short_id = #pid > 8 and pid:sub(1, 8) or pid
+      local is_active = pid ~= "" and pid == active_id
+      local mark = is_active and "●" or "○"
+      local name = (type(p.name) == "string" and p.name ~= "") and p.name
+        or (type(p.inputPath) == "string" and p.inputPath ~= "" and vim.fs.basename(p.inputPath))
+        or pid
+      local target = p.target or "?"
+      local classes = p.classCount or 0
+      local methods = p.methodCount or 0
+      local preview_lines = {
+        string.format("Name:         %s%s", name, is_active and "  (active)" or ""),
+        string.format("Project ID:   %s", pid),
+        string.format("Target:       %s", tostring(target)),
+        string.format("Input:        %s", tostring(p.inputPath or "")),
+        string.format("Src Root:     %s", tostring(p.srcRoot or "")),
+        string.format("Classes:      %d", classes),
+        string.format("Methods:      %d", methods),
+        string.format("Kotlin:       %d", p.kotlinClassCount or 0),
+        string.format("Cached Units: %d", p.cachedUnits or 0),
+        string.format("Edits Rev:    %d", p.editsRevision or 0),
+        string.format("Readiness:    %s", tostring(p.readiness or "ready")),
+      }
+      items[#items + 1] = {
+        text = string.format("%s %-32s [%s]  %5d cls  %6d meth  (%s)", mark, name, target, classes, methods, short_id),
+        pid = pid,
+        name = name,
+        project = p,
+        preview = {
+          text = table.concat(preview_lines, "\n"),
+          loc = false,
+        },
+        on_confirm = function(it)
+          if is_close_mode then
+            lsp.close_project(it.pid, function(_, cerr)
+              if cerr then return util.notify(cerr, vim.log.levels.ERROR) end
+              local next_proj = lsp.active_project()
+              local suffix = next_proj and (" — active: " .. (next_proj.name or next_proj.id)) or ""
+              util.notify(string.format("Closed dexrs project: %s (%s)%s", it.name, it.pid, suffix))
+            end)
+          else
+            lsp.set_active_project(it.pid, it.project)
+            util.notify(string.format("Active dexrs project -> %s (%s)", it.name, it.pid))
+          end
+        end,
+      }
+    end
+
+    local title = is_close_mode
+        and string.format("Close dexrs project (%d open)  [<CR> close | <C-r> reload | <C-o> open new]", #items)
+      or string.format(
+        "Dexrs projects (%d open)  [<CR> active | <C-x>/d close | <C-r> reload | <C-o> open new]",
+        #items
+      )
+
+    local picker = snacks()
+    if picker then
+      pick(picker, {
+        title = title,
+        items = items,
+        preview = "preview",
+        actions = {
+          dexrs_close_project = function(p, item)
+            if not item or not item.pid or item.pid == "" then return end
+            lsp.close_project(item.pid, function(_, cerr)
+              if cerr then return util.notify(cerr, vim.log.levels.ERROR) end
+              local remaining = lsp.known_projects()
+              local next_proj = lsp.active_project()
+              local suffix = next_proj and (" — active: " .. (next_proj.name or next_proj.id)) or ""
+              util.notify(string.format("Closed dexrs project: %s (%s)%s", item.name, item.pid, suffix))
+              p:close()
+              if #remaining > 0 then
+                M.projects(opts)
+              end
+            end)
+          end,
+          dexrs_reload_project = function(p, item)
+            if not item or not item.pid or item.pid == "" then return end
+            lsp.reload_project(nil, function(_, rerr)
+              if rerr then return util.notify(rerr, vim.log.levels.ERROR) end
+              util.notify(string.format("Reloaded dexrs project: %s (%s)", item.name, item.pid))
+              p:close()
+              M.projects(opts)
+            end, item.pid)
+          end,
+          dexrs_open_project = function(p)
+            p:close()
+            require("dexrs.open").open_path()
+          end,
+        },
+        win = {
+          input = {
+            keys = {
+              ["<C-x>"] = { "dexrs_close_project", mode = { "n", "i" }, desc = "Close project" },
+              ["d"] = { "dexrs_close_project", mode = { "n" }, desc = "Close project" },
+              ["<C-r>"] = { "dexrs_reload_project", mode = { "n", "i" }, desc = "Reload project" },
+              ["<C-o>"] = { "dexrs_open_project", mode = { "n", "i" }, desc = "Open new project" },
+            },
+          },
+          list = {
+            keys = {
+              ["<C-x>"] = { "dexrs_close_project", desc = "Close project" },
+              ["d"] = { "dexrs_close_project", desc = "Close project" },
+              ["<C-r>"] = { "dexrs_reload_project", desc = "Reload project" },
+              ["<C-o>"] = { "dexrs_open_project", desc = "Open new project" },
+            },
+          },
+        },
+      })
+    else
+      local prompt = is_close_mode and "Close dexrs project:" or "Select active dexrs project:"
+      vim.ui.select(items, { prompt = prompt, format_item = function(i) return i.text end }, function(it)
+        if it and it.on_confirm then it.on_confirm(it) end
+      end)
+    end
+  end)
+end
+
+--- Open the project picker in close mode (used by `:Dexrs close` when multiple projects are open).
+function M.close_project_picker()
+  return M.projects({ action = "close" })
 end
 
 function M.members(_, kind, filter)

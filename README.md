@@ -1,13 +1,13 @@
 # dexrs.nvim
 
-Pure-Lua, zero-build Neovim frontend for [`dexrs lsp`](https://github.com/arsylk/dex-rs) (v0.6.0+).
+Pure-Lua, zero-build Neovim frontend for [`dexrs lsp`](https://github.com/Arsylk/dexrs) (v0.8.0+).
 
 Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with zero batch export: `dexrs lsp` indexes symbols, strings, constants, xrefs, `AndroidManifest.xml`, and `resources.arsc` in milliseconds, decompiles classes on demand to Kotlin or Java, and evaluates methods in the `dexrs-vm` sandbox (`dexrs/eval`).
 
 ## Requirements
 
 - Neovim `0.11+` (`vim.lsp.config` / `vim.lsp.enable`)
-- `dexrs` `v0.6.0+` on `$PATH` (or configured via `opts.dexrs`; older `v0.2.0+` servers work for navigation without `:Dexrs eval`)
+- `dexrs` `v0.8.0+` on `$PATH` (or configured via `opts.dexrs`; older `v0.6.0+` servers work for `:Dexrs eval` and `v0.2.0+` for navigation)
 - Optional: [`snacks.nvim`](https://github.com/folke/snacks.nvim) for live streaming pickers (falls back cleanly to `vim.ui.select`)
 - Optional: JDK 17+ (`JAVA_HOME`) for stateful JVM helper calls and `runidbg-cli` (`RUNIDBG_CLI`) for native ARM64 JNI co-emulation in `:Dexrs eval`
 
@@ -40,6 +40,9 @@ Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with
 | Command | Action |
 |---|---|
 | `:Dexrs open [path] [kotlin\|java]` | Open an `.apk`, `.dex`, or unpacked APK dir live in `dexrs lsp` |
+| `:Dexrs projects` | Manage open projects (`<leader>dw`): `<CR>` switch active default, `<C-x>`/`d` close, `<C-r>` reload, `<C-o>` open new |
+| `:Dexrs use [id\|name]` | Switch the active default project by `projectId` prefix or name (or pick interactively) |
+| `:Dexrs close [id\|name\|all]` | Close an open project (active if single, picker if multiple, by id/name, or `all`) |
 | `:Dexrs packages [prefix]` | Browse package tree & live include/exclude filters |
 | `:Dexrs presets` | Toggle built-in package filter presets (`android_libs`, `google_gms`, `app_only`, …) |
 | `:Dexrs exclude [pkg]` | Exclude a package prefix from search results |
@@ -62,6 +65,20 @@ Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with
 | `:Dexrs status` | Show project class/method counts, edits revision, and cached units |
 
 Standard LSP features (`gd`, `gr`, `gi`, `K`, rename, hover with `resources.arsc` resolution, inlay hints, call/type hierarchy, semantic tokens, live `dexrs/buffersReloaded` sync with `dexrs mcp`) work natively through Neovim's built-in LSP client.
+
+## Multi-Project & Unpack Workflow
+
+Open multiple APKs/DEXs (for example a stage-1 dropper APK alongside its recovered stage-2 DEX, or `v1.apk` and `v2.apk`) in a single `dexrs lsp` session with zero cross-contamination:
+
+```vim
+:Dexrs open /path/to/stage1.apk
+:Dexrs eval --runidbg --trace --program-only   " press `d` to dump & open stage-2 DEX
+:Dexrs projects                                " `<CR>` switch default, `<C-x>`/`d` close, `<C-r>` reload, `<C-o>` open
+:Dexrs use stage1                              " switch active default by projectId prefix or name
+:Dexrs close all                               " close every open project cleanly
+```
+
+All project-scoped pickers (`:Dexrs packages`, `strings`, `constants`, `resources`, `files`, `grep`, `manifest`, `status`) automatically route to the active default project (shown in `require("dexrs").statusline()`), while cursor-scoped actions (`gd`, `K`, `:Dexrs smali`, `:Dexrs ir`, `:Dexrs eval`) always follow the current buffer.
 
 ## Tests
 

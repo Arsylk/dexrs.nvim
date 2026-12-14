@@ -17,8 +17,68 @@ function M.statusline(win)
   local buf = vim.api.nvim_win_get_buf(win)
   local state = attached[buf]
   if not state then return "" end
-  if not state.file then return state.class or "" end
-  return vim.fs.basename(state.file)
+  local base = state.file and vim.fs.basename(state.file) or (state.class or "")
+  local active = lsp.active_project()
+  local proj_name = active and active.name or nil
+  if proj_name and proj_name ~= "" then
+    if base == "" then
+      return "[" .. proj_name .. "]"
+    end
+    local multi = #lsp.known_projects() > 1
+    if multi or proj_name ~= base then
+      return "[" .. proj_name .. "] " .. base
+    end
+  end
+  return base
+end
+
+--- Match a project from `projects` by `projectId` (exact or prefix) or `name`/basename (exact or substring).
+---@param projects table[]
+---@param query string
+---@return table? match, string? err
+local function resolve_project_match(projects, query)
+  local q = vim.trim(query or "")
+  if q == "" then return nil, "Project query is empty" end
+  local q_low = q:lower()
+
+  local prefix_matches = {}
+  local name_exact = {}
+  local name_sub = {}
+  for _, p in ipairs(projects or {}) do
+    local pid = p.projectId or p.id or ""
+    local name = (type(p.name) == "string" and p.name ~= "") and p.name or ""
+    local base = (type(p.inputPath) == "string" and p.inputPath ~= "") and vim.fs.basename(p.inputPath) or ""
+    if pid == q then
+      return p, nil
+    end
+    if pid ~= "" and vim.startswith(pid:lower(), q_low) then
+      prefix_matches[#prefix_matches + 1] = p
+    end
+    if name ~= "" and name:lower() == q_low or (base ~= "" and base:lower() == q_low) then
+      name_exact[#name_exact + 1] = p
+    elseif (name ~= "" and name:lower():find(q_low, 1, true)) or (base ~= "" and base:lower():find(q_low, 1, true)) then
+      name_sub[#name_sub + 1] = p
+    end
+  end
+
+  local function pick_one(list)
+    if #list == 1 then return list[1], nil end
+    if #list > 1 then
+      local labels = {}
+      for _, p in ipairs(list) do
+        local pid = p.projectId or p.id or ""
+        labels[#labels + 1] = string.format("%s (%s)", p.name or pid, pid:sub(1, 8))
+      end
+      return nil, string.format("Ambiguous project '%s' — matches: %s", q, table.concat(labels, ", "))
+    end
+    return nil, nil
+  end
+
+  for _, bucket in ipairs({ prefix_matches, name_exact, name_sub }) do
+    local found, berr = pick_one(bucket)
+    if found or berr then return found, berr end
+  end
+  return nil, "No open dexrs project matching '" .. q .. "'"
 end
 
 local specs = {
@@ -31,6 +91,64 @@ local specs = {
   end },
   { "open-form", "Open the interactive Open Project Form for an APK, DEX, or dir", function(_, a)
     require("dexrs.open").open_path(a[1])
+  end },
+  { "projects", "Manage open projects (switch active default, reload, close)", function()
+    picker.projects()
+  end },
+  { "use", "Switch active default project by id/name (or pick)", function(_, a)
+    local query = vim.trim(table.concat(a, " "))
+    if query == "" then
+      return picker.projects()
+    end
+    lsp.list_projects(function(projects, err)
+      if err then return notify_error(err) end
+      if not projects or #projects == 0 then
+        return warn("No open dexrs projects (run :Dexrs open <apk>)")
+      end
+      local match, merr = resolve_project_match(projects, query)
+      if not match then return warn(merr) end
+      local pid = match.projectId or match.id
+      local name = (type(match.name) == "string" and match.name ~= "") and match.name or pid
+      lsp.set_active_project(pid, match)
+      util.notify(string.format("Active dexrs project -> %s (%s)", name, pid))
+    end)
+  end },
+  { "close", "Close a project (active, by id/name, 'all', or pick)", function(_, a)
+    local query = vim.trim(table.concat(a, " "))
+    if query == "all" then
+      return lsp.close_all_projects(function(count, err)
+        if err then return notify_error(err) end
+        util.notify(string.format("Closed %d dexrs project(s)", count or 0))
+      end)
+    end
+    lsp.list_projects(function(projects, err)
+      if err then return notify_error(err) end
+      if not projects or #projects == 0 then
+        return warn("No open dexrs projects")
+      end
+      if query == "" then
+        if #projects == 1 then
+          local p = projects[1]
+          local pid = p.projectId or p.id
+          local name = (type(p.name) == "string" and p.name ~= "") and p.name or pid
+          return lsp.close_project(pid, function(_, cerr)
+            if cerr then return notify_error(cerr) end
+            util.notify(string.format("Closed dexrs project: %s (%s)", name, pid))
+          end)
+        end
+        return picker.close_project_picker()
+      end
+      local match, merr = resolve_project_match(projects, query)
+      if not match then return warn(merr) end
+      local pid = match.projectId or match.id
+      local name = (type(match.name) == "string" and match.name ~= "") and match.name or pid
+      lsp.close_project(pid, function(_, cerr)
+        if cerr then return notify_error(cerr) end
+        local next_proj = lsp.active_project()
+        local suffix = next_proj and (" — active: " .. (next_proj.name or next_proj.id)) or ""
+        util.notify(string.format("Closed dexrs project: %s (%s)%s", name, pid, suffix))
+      end)
+    end)
   end },
   { "definition", "Jump to definition (LSP)", function() vim.lsp.buf.definition() end },
   { "references", "Find references (LSP)", function() vim.lsp.buf.references() end },
@@ -213,6 +331,26 @@ function M.complete(lead, line, pos)
     values = { "proguard", "tiny2", "jobf" }
   elseif name == "fallbacks" then
     values = { "cached", "all" }
+  elseif name == "use" or name == "close" then
+    local seen = {}
+    local function add_val(v)
+      if type(v) == "string" and v ~= "" and not seen[v] then
+        seen[v] = true
+        values[#values + 1] = v
+      end
+    end
+    if name == "close" then
+      add_val("all")
+    end
+    for _, p in ipairs(lsp.known_projects()) do
+      add_val(p.name)
+      add_val(p.projectId or p.id)
+    end
+    local ap = lsp.active_project()
+    if ap then
+      add_val(ap.name)
+      add_val(ap.id)
+    end
   elseif name == "eval" then
     values = {
       "--trace",
