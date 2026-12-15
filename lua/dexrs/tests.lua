@@ -832,6 +832,82 @@ function M.run_form_tests()
     error(err_e2e)
   end
 
+  -- 1b. XAPK / APKS / APKM bundle inspector, traversal guard, and cached extraction tests
+  local xapk = require("dexrs.xapk")
+  assert(xapk.is_bundle("/tmp/app.xapk") == true, "xapk should be recognized")
+  assert(xapk.is_bundle("/tmp/app.APKS") == true, "apks should be recognized case-insensitively")
+  assert(xapk.is_bundle("/tmp/app.apkm") == true, "apkm should be recognized")
+  assert(xapk.is_bundle("/tmp/app.apk") == false, "plain apk is not a split bundle")
+  assert(xapk.is_bundle("/tmp/app.zip") == false, "plain zip is not a split bundle")
+  assert(xapk.sanitize_entry("com.example.apk") == "com.example.apk")
+  assert(xapk.sanitize_entry("splits/base-master.apk") == "splits/base-master.apk")
+  assert(xapk.sanitize_entry("../evil.apk") == nil, "must reject .. traversal")
+  assert(xapk.sanitize_entry("/etc/passwd") == nil, "must reject absolute paths")
+  assert(xapk.sanitize_entry("a\\b.apk") == nil, "must reject backslashes")
+
+  local xapk_sub = dexrs.complete("xa", "Dexrs xa", 8)
+  assert(vim.tbl_contains(xapk_sub, "xapk"), "complete missing :Dexrs xapk")
+
+  -- Synthetic .xapk bundle built with python3 zipfile around a valid DEX-bearing APK
+  local xapk_path = "/tmp/opencode/dexrs-test-bundle-" .. stamp .. ".xapk"
+  local inner_apk_src = apk_path or nil
+  local build_xapk_py = table.concat({
+    "import json, sys, zipfile",
+    "xapk_out, dex_or_apk = sys.argv[1], sys.argv[2]",
+    "manifest = {",
+    "  'xapk_version': 2,",
+    "  'package_name': 'com.example.xapktest',",
+    "  'name': 'XapkTest',",
+    "  'split_apks': [",
+    "    {'file': 'config.arm64_v8a.apk', 'id': 'config.arm64_v8a'},",
+    "    {'file': 'com.example.xapktest.apk', 'id': 'base'},",
+    "  ],",
+    "}",
+    "with zipfile.ZipFile(xapk_out, 'w') as z:",
+    "  z.writestr('manifest.json', json.dumps(manifest))",
+    "  z.writestr('config.arm64_v8a.apk', b'PK\\x05\\x06' + b'\\x00' * 18)",
+    "  if dex_or_apk.endswith('.apk'):",
+    "    z.write(dex_or_apk, 'com.example.xapktest.apk')",
+    "  else:",
+    "    import io",
+    "    buf = io.BytesIO()",
+    "    with zipfile.ZipFile(buf, 'w') as inner:",
+    "      inner.write(dex_or_apk, 'classes.dex')",
+    "    z.writestr('com.example.xapktest.apk', buf.getvalue())",
+  }, "\n")
+  local xapk_seed = inner_apk_src or "/opt/github/dex-rs/fixtures/dex/java-naming.dex"
+  local mk = vim.system({ "python3", "-c", build_xapk_py, xapk_path, xapk_seed }):wait()
+  assert(mk.code == 0, "failed to create synthetic xapk: " .. tostring(mk.stderr))
+
+  local xinfo, xerr, xdone = nil, nil, false
+  xapk.inspect(xapk_path, function(info, err)
+    xinfo, xerr, xdone = info, err, true
+  end)
+  assert(vim.wait(5000, function() return xdone end, 15), "timeout waiting for xapk.inspect")
+  assert(not xerr and xinfo, "xapk.inspect failed: " .. tostring(xerr))
+  assert(xinfo.base and xinfo.base.entry == "com.example.xapktest.apk", "expected manifest base APK first")
+  assert(xinfo.apks[1].kind == "base" and xinfo.apks[2].kind == "config", "expected [base] before [config]")
+  assert(xinfo.non_config_count == 1 and xinfo.config_count == 1, "expected 1 base + 1 config")
+
+  local ex1, ex1_err, ex1_cached, ex1_done = nil, nil, nil, false
+  xapk.extract_entry(xapk_path, xinfo.base.entry, function(p, err, cached)
+    ex1, ex1_err, ex1_cached, ex1_done = p, err, cached, true
+  end)
+  assert(vim.wait(5000, function() return ex1_done end, 15), "timeout waiting for xapk.extract_entry (1)")
+  assert(not ex1_err and ex1 and ex1_cached == false, "1st extract should write fresh file: " .. tostring(ex1_err))
+  assert(vim.uv.fs_stat(ex1) ~= nil, "extracted base APK missing on disk")
+
+  local ex2, ex2_err, ex2_cached, ex2_done = nil, nil, nil, false
+  xapk.extract_entry(xapk_path, xinfo.base.entry, function(p, err, cached)
+    ex2, ex2_err, ex2_cached, ex2_done = p, err, cached, true
+  end)
+  assert(vim.wait(5000, function() return ex2_done end, 15), "timeout waiting for xapk.extract_entry (2)")
+  assert(not ex2_err and ex2 == ex1 and ex2_cached == true, "2nd extract should hit cache")
+
+  local xcache_dir = xapk.cache_dir(xapk_path)
+  pcall(vim.uv.fs_unlink, xapk_path)
+  if xcache_dir then pcall(vim.fn.delete, xcache_dir, "rf") end
+
   print("dexrs.nvim form & live E2E tests passed!")
   return true
 end

@@ -22,7 +22,13 @@ and interactive sandbox method evaluation via `dexrs/eval`.
 2. COMMANDS                                                   *dexrs-commands*
 
                                                                       *:Dexrs*
-:Dexrs open [path] [kotlin|java]   Open APK/DEX/dir live in `dexrs lsp`.
+:Dexrs open [path] [kotlin|java]   Open APK/XAPK/APKS/APKM/DEX/dir live in `dexrs lsp`.
+                                   For `.xapk`/`.apks`/`.apkm` split bundles, auto-extracts
+                                   the base APK into a cached `0700` dir when unambiguous,
+                                   or opens a split picker when multiple code splits exist.
+:Dexrs xapk [path] [kotlin|java]   Inspect an `.xapk`/`.apks`/`.apkm` bundle and pick any
+                                   embedded split APK (including config/ABI splits or all
+                                   non-config splits in multi-project mode).
 :Dexrs projects                    Manage open projects (default key
                                    `<leader>dw`). Picker keybinds:
                                      `<CR>`       switch active default project

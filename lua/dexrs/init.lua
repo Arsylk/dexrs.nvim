@@ -89,8 +89,42 @@ local specs = {
       require("dexrs.open").open_path(a[1], a[2])
     end
   end },
-  { "open-form", "Open the interactive Open Project Form for an APK, DEX, or dir", function(_, a)
+  { "open-form", "Open the interactive Open Project Form for an APK, DEX, XAPK, or dir", function(_, a)
     require("dexrs.open").open_path(a[1])
+  end },
+  { "xapk", "Inspect & pick split APKs inside an .xapk/.apks/.apkm bundle", function(_, a)
+    local xapk = require("dexrs.xapk")
+    local target = (a[1] and a[1] ~= "") and util.absolute(a[1]) or nil
+    if not target then
+      local cur = vim.api.nvim_buf_get_name(0)
+      if xapk.is_bundle(cur) then
+        target = util.absolute(cur)
+      else
+        local dir = context.current_dir()
+        local bundles = {}
+        if vim.uv.fs_stat(dir) and vim.uv.fs_stat(dir).type == "directory" then
+          for name, kind in vim.fs.dir(dir) do
+            if (kind == "file" or kind == "link") and xapk.is_bundle(name) then
+              bundles[#bundles + 1] = vim.fs.joinpath(dir, name)
+            end
+          end
+        end
+        table.sort(bundles)
+        if #bundles == 1 then
+          target = bundles[1]
+        elseif #bundles > 1 then
+          return vim.ui.select(bundles, {
+            prompt = "Select XAPK/APKS bundle:",
+            format_item = function(p) return vim.fs.basename(p) end,
+          }, function(chosen)
+            if chosen then xapk.open(chosen, { pick = true, target_or_opts = a[2] }) end
+          end)
+        else
+          return warn("No .xapk/.apks/.apkm bundle given or found in " .. dir)
+        end
+      end
+    end
+    xapk.open(target, { pick = true, target_or_opts = a[2] })
   end },
   { "projects", "Manage open projects (switch active default, reload, close)", function()
     picker.projects()
@@ -303,7 +337,7 @@ function M.run(name, args)
   local spec = commands[name]
   if not spec then return warn("Unknown Dexrs subcommand: " .. tostring(name)) end
   args = args or {}
-  if name == "open" or name == "open-form" then return spec[3](nil, args) end
+  if name == "open" or name == "open-form" or name == "xapk" then return spec[3](nil, args) end
   local ctx = context.context()
   if not ctx.lsp and not lsp.get_client(ctx.root, ctx.buf) then
     return warn("No active dexrs LSP client; run :Dexrs open <apk|dex|dir>")
@@ -317,8 +351,8 @@ function M.complete(lead, line, pos)
   local values = {}
   if not name then
     values = vim.tbl_keys(commands)
-  elseif name == "open" then
-    if rest:match("^open%s+%S+%s+") then
+  elseif name == "open" or name == "xapk" then
+    if rest:match("^%S+%s+%S+%s+") then
       values = { "kotlin", "java" }
     else
       return vim.fn.getcompletion(lead, "file")

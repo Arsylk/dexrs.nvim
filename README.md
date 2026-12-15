@@ -39,7 +39,8 @@ Open `.apk` and `.dex` files or unpacked APK directories directly in Neovim with
 
 | Command | Action |
 |---|---|
-| `:Dexrs open [path] [kotlin\|java]` | Open an `.apk`, `.dex`, or unpacked APK dir live in `dexrs lsp` |
+| `:Dexrs open [path] [kotlin\|java]` | Open an `.apk`, `.xapk`/`.apks`/`.apkm` split bundle, `.dex`, or unpacked APK dir live in `dexrs lsp` |
+| `:Dexrs xapk [path] [kotlin\|java]` | Inspect an `.xapk`/`.apks`/`.apkm` bundle and pick any split APK (or open all non-config splits side-by-side) |
 | `:Dexrs projects` | Manage open projects (`<leader>dw`): `<CR>` switch active default, `<C-x>`/`d` close, `<C-r>` reload, `<C-o>` open new |
 | `:Dexrs use [id\|name]` | Switch the active default project by `projectId` prefix or name (or pick interactively) |
 | `:Dexrs close [id\|name\|all]` | Close an open project (active if single, picker if multiple, by id/name, or `all`) |

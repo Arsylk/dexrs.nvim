@@ -50,16 +50,22 @@ local function plain(buf, file)
 end
 
 local function find_apks(dir_path)
-  local apks, base = {}, nil
+  local apks, base, bundles = {}, nil, {}
+  local xapk = require("dexrs.xapk")
   for name, kind in vim.fs.dir(dir_path) do
-    if (kind == "file" or kind == "link") and name:match("%.apk$") then
+    if kind == "file" or kind == "link" then
       local p = vim.fs.joinpath(dir_path, name)
-      apks[#apks + 1] = p
-      if name == "base.apk" then base = p end
+      if name:match("%.apk$") then
+        apks[#apks + 1] = p
+        if name == "base.apk" then base = p end
+      elseif xapk.is_bundle(name) then
+        bundles[#bundles + 1] = p
+      end
     end
   end
   table.sort(apks)
-  return apks, base
+  table.sort(bundles)
+  return apks, base, bundles
 end
 
 local function has_dex(dir_path)
@@ -152,13 +158,13 @@ function M.open_form(path, callbacks)
   })
 end
 
---- BufReadCmd handler for *.dex and *.apk.
+--- BufReadCmd handler for *.dex, *.apk, *.xapk, *.apks, and *.apkm.
 function M.handle(ev)
   local buf, file = ev.buf, vim.fn.fnamemodify(ev.match, ":p")
   if vim.fn.filereadable(file) ~= 1 then return end
 
   -- Immediately guard the buffer synchronously so accidental `:w` can NEVER
-  -- truncate the .apk / .dex file on disk.
+  -- truncate the .apk / .dex / .xapk file on disk.
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
@@ -170,6 +176,38 @@ function M.handle(ev)
   if mode == "off" then
     return plain(buf, file)
   end
+
+  local xapk = require("dexrs.xapk")
+  if xapk.is_bundle(file) then
+    vim.schedule(function()
+      xapk.open(file, {
+        dispatch = function(apk_path)
+          if mode == "lsp" then
+            M.open_live(apk_path)
+            cleanup_placeholder(buf)
+          else
+            M.open_form(apk_path, {
+              on_submit = function(opts)
+                cleanup_placeholder(buf)
+                M.open_live(apk_path, opts)
+              end,
+              on_cancel = function()
+                cleanup_placeholder(buf)
+              end,
+              on_plain = function()
+                plain(buf, file)
+              end,
+            })
+          end
+        end,
+        on_cancel = function()
+          cleanup_placeholder(buf)
+        end,
+      })
+    end)
+    return
+  end
+
   if mode == "lsp" then
     vim.schedule(function()
       M.open_live(file)
@@ -193,7 +231,7 @@ function M.handle(ev)
   end)
 end
 
---- Smart-open an .apk, .dex, unpacked APK dir (`classes.dex`), or directory containing APKs.
+--- Smart-open an .apk, .dex, .xapk/.apks/.apkm bundle, unpacked APK dir (`classes.dex`), or directory containing APKs.
 --- When `target_or_opts` is omitted, opens the interactive Open Project Form.
 ---@param path? string defaults to current buffer's directory (Oil / file dir / cwd)
 ---@param target_or_opts? string|table optional target ("kotlin" | "java") or full options table
@@ -204,7 +242,11 @@ function M.open_path(path, target_or_opts)
     return util.notify("Path not found: " .. input, vim.log.levels.WARN)
   end
 
+  local xapk = require("dexrs.xapk")
   local function dispatch(chosen)
+    if xapk.is_bundle(chosen) then
+      return xapk.open(chosen, { target_or_opts = target_or_opts })
+    end
     if target_or_opts ~= nil then
       return M.open_live(chosen, target_or_opts)
     end
@@ -218,7 +260,7 @@ function M.open_path(path, target_or_opts)
     if has_dex(input) > 0 then
       return dispatch(input)
     end
-    local apks, base = find_apks(input)
+    local apks, base, bundles = find_apks(input)
     if base then
       return dispatch(base)
     elseif #apks == 1 then
@@ -230,9 +272,18 @@ function M.open_path(path, target_or_opts)
       }, function(chosen)
         if chosen then dispatch(chosen) end
       end)
+    elseif #bundles == 1 then
+      return dispatch(bundles[1])
+    elseif #bundles > 1 then
+      return vim.ui.select(bundles, {
+        prompt = "Select XAPK/APKS bundle to open:",
+        format_item = function(p) return vim.fs.basename(p) end,
+      }, function(chosen)
+        if chosen then dispatch(chosen) end
+      end)
     end
   end
-  util.notify("No .apk, .dex, or unpacked APK dir found at " .. input, vim.log.levels.WARN)
+  util.notify("No .apk, .xapk, .dex, or unpacked APK dir found at " .. input, vim.log.levels.WARN)
 end
 
 --- Check a directory (e.g. on VimEnter) for an unpacked APK (`classes.dex` / `base.apk`).
@@ -261,8 +312,8 @@ function M.register()
   local group = vim.api.nvim_create_augroup("dexrs_open", { clear = true })
   vim.api.nvim_create_autocmd("BufReadCmd", {
     group = group,
-    pattern = { "*.dex", "*.apk" },
-    desc = "dexrs.nvim: open .dex/.apk files live in dexrs lsp",
+    pattern = { "*.dex", "*.apk", "*.xapk", "*.apks", "*.apkm" },
+    desc = "dexrs.nvim: open .dex/.apk/.xapk/.apks/.apkm files live in dexrs lsp",
     callback = function(ev) M.handle(ev) end,
   })
 end
