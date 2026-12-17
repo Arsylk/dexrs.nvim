@@ -1,7 +1,19 @@
--- Interactive sandbox method evaluator (`:Dexrs eval` / LSP `dexrs/eval`, v0.6.0+).
+-- Interactive sandbox method evaluator (`:Dexrs eval` / `:Dexrs script` / `:Dexrs vm-classes`, v0.8.1+).
+local config = require("dexrs.config")
 local lsp = require("dexrs.lsp")
 local util = require("dexrs.util")
 local M = {}
+
+local VALID_PRESETS = {
+  ["clean-device"] = true,
+  ["root-clean"] = true,
+  ["telemetry-noop"] = true,
+  ["net-offline"] = true,
+  ["all-permissions"] = true,
+  ["dexguard"] = true,
+}
+
+local MAX_VFS_SEED_BYTES = 256 * 1024
 
 local function notify_error(err)
   util.notify(err, vim.log.levels.ERROR)
@@ -131,9 +143,108 @@ function M.parse_input_args(input)
   return out, nil
 end
 
+--- Parse a `--mock` flag value into either `{ wildcard = "..." }` or `{ mock = { class, name, descriptor, return } }`.
+---@param raw string
+---@return table? parsed, string? err
+local function parse_mock_flag(raw)
+  local eq = raw:find("=", 1, true)
+  if not eq then
+    return nil, "invalid --mock `" .. raw .. "`: expected `<member>=<val>` or `<pkg.**>=noop`"
+  end
+  local lhs = vim.trim(raw:sub(1, eq - 1))
+  local rhs = vim.trim(raw:sub(eq + 1))
+  if lhs == "" then
+    return nil, "invalid --mock `" .. raw .. "`: empty target"
+  end
+  if rhs:lower() == "noop"
+    and (lhs:find("*", 1, true)
+      or (not lhs:find("->", 1, true) and not lhs:find("(", 1, true) and not lhs:find(":", 1, true)))
+  then
+    return { wildcard = lhs }, nil
+  end
+
+  local cls, rest
+  if lhs:find("->", 1, true) then
+    cls, rest = lhs:match("^(.-)%->(.+)$")
+  else
+    local p_idx = lhs:find("(", 1, true)
+    local c_idx = lhs:find(":", 1, true)
+    local split_idx = p_idx and c_idx and math.min(p_idx, c_idx) or p_idx or c_idx
+    if split_idx then
+      local prefix = lhs:sub(1, split_idx - 1)
+      local suffix = lhs:sub(split_idx)
+      local cls_dotted, mname = prefix:match("^(.+)%.([^%.]+)$")
+      if cls_dotted and mname and cls_dotted ~= "" and mname ~= "" then
+        cls = "L" .. cls_dotted:gsub("%.", "/") .. ";"
+        rest = mname .. suffix
+      end
+    end
+  end
+  if not cls or not rest then
+    return nil, "invalid --mock `" .. raw .. "`: expected `Lcls;->m(D)R=val`, `pkg.Cls.m(D)R=val`, or `pkg.**=noop`"
+  end
+  local name, desc
+  if rest:find("(", 1, true) then
+    name, desc = rest:match("^([^%(]+)(%(.+)$")
+  elseif rest:find(":", 1, true) then
+    name, desc = rest:match("^([^:]+):(.+)$")
+  end
+  if not name or not desc or name == "" or desc == "" then
+    return nil, "invalid --mock `" .. raw .. "`: missing method/field descriptor"
+  end
+  return {
+    mock = {
+      class = cls,
+      name = name,
+      descriptor = desc,
+      ["return"] = parse_scalar_token(rhs),
+    },
+  }, nil
+end
+
+--- Parse a `--vfs` flag (`<abs_path>=@<host_file>|missing|<text>`) into `(path, json_value)`.
+---@param raw string
+---@return string? path, any value, string? err
+local function parse_vfs_flag(raw)
+  local eq = raw:find("=", 1, true)
+  if not eq then
+    return nil, nil, "invalid --vfs `" .. raw .. "`: expected `<abs_path>=@<host_file>|missing|<text>`"
+  end
+  local path = vim.trim(raw:sub(1, eq - 1))
+  local val = raw:sub(eq + 1)
+  if path == "" or not vim.startswith(path, "/") then
+    return nil, nil, "invalid --vfs `" .. raw .. "`: path must start with `/`"
+  end
+  if val == "missing" then
+    return path, vim.NIL, nil
+  end
+  if vim.startswith(val, "@") then
+    local host = util.absolute(vim.fn.expand(val:sub(2)))
+    local st = vim.uv.fs_stat(host)
+    if not st or st.type ~= "file" then
+      return nil, nil, "invalid --vfs `" .. raw .. "`: host file not found: " .. host
+    end
+    if st.size > MAX_VFS_SEED_BYTES then
+      return nil, nil, string.format("invalid --vfs `%s`: host file exceeds %d bytes", raw, MAX_VFS_SEED_BYTES)
+    end
+    local fd, oerr = vim.uv.fs_open(host, "r", 292)
+    if not fd then
+      return nil, nil, "invalid --vfs `" .. raw .. "`: cannot open " .. host .. ": " .. tostring(oerr)
+    end
+    local data, rerr = vim.uv.fs_read(fd, st.size, 0)
+    vim.uv.fs_close(fd)
+    if rerr or type(data) ~= "string" then
+      return nil, nil, "invalid --vfs `" .. raw .. "`: cannot read " .. host .. ": " .. tostring(rerr)
+    end
+    return path, { base64 = vim.base64.encode(data) }, nil
+  end
+  return path, val, nil
+end
+
 --- Parse `:Dexrs eval` CLI-like arguments & flags.
 --- Supported flags:
----   `--trace`, `--program-only`, `--runidbg`, `--device=<preset>`, `--fuel=<N>`, `--no-jdk-helper`
+---   `--trace`, `--program-only`, `--runidbg`, `--device=<preset>`, `--fuel=<N>`, `--no-jdk-helper`,
+---   `--preset=<name>` (repeatable), `--pkg=<name>`, `--mock=<spec>` (repeatable), `--vfs=<path=val>` (repeatable)
 --- Positional args:
 ---   `[<method_descriptor>] [<json_opts_or_args_array>]`
 ---@param raw_args? string[]
@@ -143,8 +254,19 @@ function M.parse_args(raw_args)
   local opts = {}
   local positionals = {}
   local i = 1
+  local function take_flag_value(tok, flag)
+    local prefix = flag .. "="
+    if vim.startswith(tok, prefix) then
+      return tok:sub(#prefix + 1), true
+    elseif tok == flag then
+      i = i + 1
+      return raw_args[i], true
+    end
+    return nil, false
+  end
   while i <= #raw_args do
     local tok = raw_args[i]
+    local val, matched
     if tok == "--trace" then
       opts.traceCalls = true
     elseif tok == "--program-only" or tok == "--trace-program-only" then
@@ -154,34 +276,72 @@ function M.parse_args(raw_args)
       opts.useRunidbg = true
     elseif tok == "--no-jdk-helper" then
       opts.useJdkHelper = false
-    elseif vim.startswith(tok, "--device=") then
-      local val = tok:sub(#"--device=" + 1)
-      if val == "" then return nil, "--device requires a preset name (pixel8pro|pixel5|s24ultra|xiaomi14)" end
-      opts.device = val
-    elseif tok == "--device" then
-      i = i + 1
-      local val = raw_args[i]
-      if not val or val == "" then
-        return nil, "--device requires a preset name (pixel8pro|pixel5|s24ultra|xiaomi14)"
-      end
-      opts.device = val
-    elseif vim.startswith(tok, "--fuel=") then
-      local val = tonumber(tok:sub(#"--fuel=" + 1))
-      if not val or val < 1 or math.floor(val) ~= val then
-        return nil, "--fuel requires a positive integer"
-      end
-      opts.maxFuel = val
-    elseif tok == "--fuel" then
-      i = i + 1
-      local val = tonumber(raw_args[i] or "")
-      if not val or val < 1 or math.floor(val) ~= val then
-        return nil, "--fuel requires a positive integer"
-      end
-      opts.maxFuel = val
-    elseif vim.startswith(tok, "--") then
-      return nil, "Unknown :Dexrs eval flag: " .. tok
     else
-      positionals[#positionals + 1] = tok
+      val, matched = take_flag_value(tok, "--device")
+      if matched then
+        if not val or val == "" then
+          return nil, "--device requires a preset name (pixel8pro|pixel5|s24ultra|xiaomi14)"
+        end
+        opts.device = val
+      else
+        val, matched = take_flag_value(tok, "--fuel")
+        if matched then
+          local n = tonumber(val or "")
+          if not n or n < 1 or math.floor(n) ~= n then
+            return nil, "--fuel requires a positive integer"
+          end
+          opts.maxFuel = n
+        else
+          val, matched = take_flag_value(tok, "--preset")
+          if matched then
+            local p = vim.trim(val or ""):lower()
+            if not VALID_PRESETS[p] then
+              return nil, "--preset requires one of: clean-device, root-clean, telemetry-noop, net-offline, all-permissions, dexguard"
+            end
+            opts.presets = opts.presets or {}
+            opts.presets[#opts.presets + 1] = p
+          else
+            val, matched = take_flag_value(tok, "--pkg")
+            if matched then
+              if not val or vim.trim(val) == "" then
+                return nil, "--pkg requires an Android package name (e.g. com.example.app)"
+              end
+              opts.packageOverride = vim.trim(val)
+            else
+              val, matched = take_flag_value(tok, "--mock")
+              if matched then
+                if not val or val == "" then
+                  return nil, "--mock requires `<member>=<val>` or `<pkg.**>=noop`"
+                end
+                local pm, merr = parse_mock_flag(val)
+                if not pm then return nil, merr end
+                if pm.wildcard then
+                  opts.wildcardMocks = opts.wildcardMocks or {}
+                  opts.wildcardMocks[#opts.wildcardMocks + 1] = pm.wildcard
+                else
+                  opts.mocks = opts.mocks or {}
+                  opts.mocks[#opts.mocks + 1] = pm.mock
+                end
+              else
+                val, matched = take_flag_value(tok, "--vfs")
+                if matched then
+                  if not val or val == "" then
+                    return nil, "--vfs requires `<abs_path>=@<host_file>|missing|<text>`"
+                  end
+                  local vpath, vval, verr = parse_vfs_flag(val)
+                  if not vpath then return nil, verr end
+                  opts.vfsSeeds = opts.vfsSeeds or {}
+                  opts.vfsSeeds[vpath] = vval
+                elseif vim.startswith(tok, "--") then
+                  return nil, "Unknown :Dexrs eval flag: " .. tok
+                else
+                  positionals[#positionals + 1] = tok
+                end
+              end
+            end
+          end
+        end
+      end
     end
     i = i + 1
   end
@@ -349,6 +509,15 @@ function M.format_result(method, res)
   local refusal = res.refusal
   if refusal ~= nil and refusal ~= vim.NIL and tostring(refusal) ~= "" then
     lines[#lines + 1] = "Refusal:  " .. tostring(refusal)
+  end
+
+  local script_stdout = res.script_stdout or res.scriptStdout
+  if type(script_stdout) == "string" and script_stdout ~= "" then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Script Output"
+    for _, ln in ipairs(vim.split(script_stdout:gsub("\n$", ""), "\n", { plain = true })) do
+      lines[#lines + 1] = "  " .. ln
+    end
   end
 
   local stack_trace = res.stackTrace or res.stack_trace
@@ -705,6 +874,429 @@ function M.run(ctx, args)
   else
     prompt_method()
   end
+end
+
+--- Open a read-only scratch split with `q` to close.
+---@param title string
+---@param lines string[]
+---@param ft? string
+local function open_text_scratch(title, lines, ft)
+  local existing = vim.fn.bufnr(title)
+  if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
+    pcall(vim.api.nvim_buf_delete, existing, { force = true })
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  pcall(vim.api.nvim_buf_set_name, buf, title)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  if ft then vim.bo[buf].filetype = ft end
+  vim.bo[buf].modifiable = true
+  vim.bo[buf].readonly = false
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  vim.keymap.set("n", "q", function()
+    if #vim.api.nvim_tabpage_list_wins(0) > 1 then
+      pcall(vim.api.nvim_win_close, 0, true)
+    else
+      pcall(vim.cmd, "bwipeout!")
+    end
+  end, { buffer = buf, silent = true, nowait = true, desc = "Close dexrs scratch view" })
+  vim.cmd("botright vsplit")
+  vim.api.nvim_win_set_buf(0, buf)
+  return buf
+end
+
+--- Resolve the active project's APK/DEX input path for CLI-backed commands (`:Dexrs script`).
+---@param ctx table?
+---@param cb fun(input_path: string?, err: string?)
+local function resolve_active_input_path(ctx, cb)
+  local ap = lsp.active_project()
+  local cached = ap and ap.summary and ap.summary.inputPath
+  if type(cached) == "string" and cached ~= "" then
+    return cb(cached, nil)
+  end
+  lsp.request(ctx and ctx.root, "dexrs/status", {}, function(res, err)
+    if err then return cb(nil, tostring(err)) end
+    local s = (res and res.summary) or res or {}
+    local p = s.inputPath or s.input_path
+    if type(p) == "string" and p ~= "" then
+      cb(p, nil)
+    else
+      cb(nil, "Active dexrs project has no inputPath; open an APK/DEX first")
+    end
+  end, ctx and ctx.buf)
+end
+
+--- Run a unified single-file JS session script (`dexrs eval <apk> --script <file.js> --json`).
+--- Drives shared `tmpfs` VFS, Java/DEX (`dexrs-vm`), and ARM64 native (`runidbg`) together.
+---@param ctx table?
+---@param args? string[]
+function M.run_script(ctx, args)
+  args = args or {}
+  local script_path = nil
+  local extra_flags = {}
+  for _, tok in ipairs(args) do
+    if not script_path and not vim.startswith(tok, "-") then
+      script_path = tok
+    else
+      extra_flags[#extra_flags + 1] = tok
+    end
+  end
+
+  local function execute_script(chosen_path)
+    if not chosen_path or vim.trim(chosen_path) == "" then return end
+    local abs_script = util.absolute(vim.fn.expand(vim.trim(chosen_path)))
+    if not vim.uv.fs_stat(abs_script) then
+      return notify_error("Script file not found: " .. abs_script)
+    end
+    resolve_active_input_path(ctx, function(input_path, err)
+      if not input_path then return notify_error(err or "No active project") end
+      local bin = config.options.dexrs or "dexrs"
+      local argv = { bin, "eval", input_path, "--script", abs_script, "--json" }
+      for _, fl in ipairs(extra_flags) do
+        argv[#argv + 1] = fl
+      end
+      util.notify("Running dexrs script " .. vim.fs.basename(abs_script) .. "...")
+      vim.system(argv, { text = true, env = config.options.env }, vim.schedule_wrap(function(obj)
+        local stdout = obj.stdout or ""
+        local stderr = obj.stderr or ""
+        local ok_dec, decoded = pcall(vim.json.decode, stdout)
+        if ok_dec and type(decoded) == "table" then
+          M.show_result("script:" .. vim.fs.basename(abs_script), decoded)
+          if stderr ~= "" then
+            util.notify("dexrs script stderr: " .. vim.trim(stderr):sub(1, 200), vim.log.levels.WARN)
+          end
+        else
+          local lines = {
+            "# dexrs script (" .. vim.fs.basename(abs_script) .. ")",
+            "",
+            "Exit code: " .. tostring(obj.code),
+            "Command:   " .. table.concat(argv, " "),
+          }
+          if stdout ~= "" then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = "## stdout"
+            vim.list_extend(lines, vim.split(stdout:gsub("\n$", ""), "\n", { plain = true }))
+          end
+          if stderr ~= "" then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = "## stderr"
+            vim.list_extend(lines, vim.split(stderr:gsub("\n$", ""), "\n", { plain = true }))
+          end
+          open_text_scratch("dexrs://script/" .. vim.fs.basename(abs_script), lines, "markdown")
+        end
+      end))
+    end)
+  end
+
+  if script_path then
+    return execute_script(script_path)
+  end
+  local cur_name = vim.api.nvim_buf_get_name(0)
+  local default_path = (cur_name ~= "" and cur_name:match("%.js$")) and cur_name or ""
+  vim.ui.input({
+    prompt = "Unified dexrs session script (.js): ",
+    default = default_path,
+    completion = "file",
+  }, execute_script)
+end
+
+--- Format a `dexrs unpack --json` result into readable scratch-buffer lines.
+---@param res table
+---@return string[]
+function M.format_unpack_result(res)
+  res = res or {}
+  local lines = {
+    "# dexrs unpack",
+    "",
+    "Input:        " .. tostring(res.input or ""),
+    "Output:       " .. tostring(res.output_dir or ""),
+  }
+  if res.package_name and res.package_name ~= vim.NIL and res.package_name ~= "" then
+    lines[#lines + 1] = "Package:      " .. tostring(res.package_name)
+  end
+  if res.application_class and res.application_class ~= vim.NIL and res.application_class ~= "" then
+    lines[#lines + 1] = "Application:  " .. tostring(res.application_class)
+  end
+  if res.app_component_factory and res.app_component_factory ~= vim.NIL and res.app_component_factory ~= "" then
+    lines[#lines + 1] = "Factory:      " .. tostring(res.app_component_factory)
+  end
+  lines[#lines + 1] = "Status:       " .. tostring(res.status or "unknown")
+  if res.fuel_used ~= nil then
+    lines[#lines + 1] = "Fuel:         " .. tostring(res.fuel_used)
+  end
+  if res.threw_class and res.threw_class ~= vim.NIL then
+    local msg = (res.threw_message and res.threw_message ~= vim.NIL and res.threw_message ~= "")
+      and (": " .. tostring(res.threw_message)) or ""
+    lines[#lines + 1] = "Threw:        " .. tostring(res.threw_class) .. msg
+  end
+  if res.refusal and res.refusal ~= vim.NIL and res.refusal ~= "" then
+    lines[#lines + 1] = "Refusal:      " .. tostring(res.refusal)
+  end
+  if res.report_path and res.report_path ~= vim.NIL and res.report_path ~= "" then
+    lines[#lines + 1] = "Report:       " .. tostring(res.report_path)
+  end
+
+  local phases = res.phases
+  if type(phases) == "table" and #phases > 0 then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Phases (" .. #phases .. ")"
+    for _, p in ipairs(phases) do
+      local outcome = tostring(p.status or "?")
+      if outcome == "refused" and p.refusal and p.refusal ~= vim.NIL then
+        outcome = "refused: " .. tostring(p.refusal)
+      elseif outcome == "threw" then
+        local cls = (p.threw_class and p.threw_class ~= vim.NIL) and tostring(p.threw_class) or "<unknown>"
+        local msg = (p.threw_message and p.threw_message ~= vim.NIL and p.threw_message ~= "")
+          and (": " .. tostring(p.threw_message)) or ""
+        outcome = "threw " .. cls .. msg
+      end
+      lines[#lines + 1] = string.format(
+        "  %s [fuel %s]: %s",
+        tostring(p.method or "?"),
+        tostring(p.fuel_used or 0),
+        outcome
+      )
+      if type(p.stack_trace) == "table" then
+        for _, frame in ipairs(p.stack_trace) do
+          lines[#lines + 1] = "    at " .. tostring(frame)
+        end
+      end
+    end
+  end
+
+  local dexes = res.recovered_dexes
+  if type(dexes) == "table" and #dexes > 0 then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Recovered DEXes (" .. #dexes .. ")  [press 'o' to open in dexrs]"
+    for _, d in ipairs(dexes) do
+      local sha = tostring(d.sha256 or "")
+      lines[#lines + 1] = string.format(
+        "  [%02d] %s (%s bytes, dex v%s, %s classes, %s methods, sha256=%s..)",
+        tonumber(d.index) or 0,
+        tostring(d.dumped_path or d.path or ""),
+        tostring(d.size or 0),
+        tostring(d.dex_version or "?"),
+        tostring(d.class_count or 0),
+        tostring(d.method_count or 0),
+        sha:sub(1, 16)
+      )
+    end
+  else
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Recovered DEXes (0)"
+    lines[#lines + 1] = "  (none)"
+  end
+
+  local script_stdout = res.script_stdout
+  if type(script_stdout) == "string" and script_stdout ~= "" then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Script Output"
+    for _, ln in ipairs(vim.split(script_stdout:gsub("\n$", ""), "\n", { plain = true })) do
+      lines[#lines + 1] = "  " .. ln
+    end
+  end
+
+  local artifacts = res.captured_artifacts
+  if type(artifacts) == "table" and #artifacts > 0 then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Captured Artifacts (" .. #artifacts .. ")  [press 'd' to dump]"
+    for idx, art in ipairs(artifacts) do
+      local kind = tostring(art.kind or "artifact")
+      local path = tostring(art.path or "")
+      local size = art.size or 0
+      local dumped = (art.dumped_path and art.dumped_path ~= vim.NIL) and (" -> " .. tostring(art.dumped_path)) or ""
+      lines[#lines + 1] = string.format("  [%d] %s %s (%s bytes)%s", idx, kind, path, tostring(size), dumped)
+    end
+  end
+
+  local missing = res.missing_env
+  if type(missing) == "table" and #missing > 0 then
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "## Missing Environment (" .. #missing .. ")"
+    for _, item in ipairs(missing) do
+      local kind = tostring(item.kind or "missing")
+      local cls = tostring(item.class or "")
+      local name = tostring(item.name or "")
+      local desc = tostring(item.descriptor or "")
+      local sep = (desc ~= "" and not vim.startswith(desc, "(")) and ":" or ""
+      local target = cls ~= "" and string.format("%s->%s%s%s", cls, name, sep, desc) or name
+      lines[#lines + 1] = string.format("  [%s] %s: %s", kind, target, tostring(item.reason or ""))
+      local sug = item.suggested_mock or item.suggest
+      if sug and sug ~= vim.NIL and tostring(sug) ~= "" then
+        lines[#lines + 1] = "    suggest: " .. tostring(sug)
+      end
+    end
+  end
+
+  return lines
+end
+
+--- Render a `dexrs unpack --json` result in a scratch split (`o` opens a recovered DEX, `d` dumps, `q` closes).
+---@param res table
+---@return integer buf
+function M.show_unpack_result(res)
+  local base = vim.fs.basename(tostring(res.input or "apk")):gsub("[^%w_%.%-]", "_")
+  local title = "dexrs://unpack/" .. base
+  local lines = M.format_unpack_result(res)
+  local buf = open_text_scratch(title, lines, "markdown")
+  vim.b[buf].dexrs_eval_artifacts = (type(res.captured_artifacts) == "table") and res.captured_artifacts or {}
+  vim.b[buf].dexrs_unpack_dexes = (type(res.recovered_dexes) == "table") and res.recovered_dexes or {}
+
+  vim.keymap.set("n", "d", function()
+    prompt_dump_artifacts(vim.b[buf].dexrs_eval_artifacts or {})
+  end, { buffer = buf, silent = true, nowait = true, desc = "Dump captured dexrs unpack artifact" })
+
+  local function open_recovered_dex()
+    local dexes = vim.b[buf].dexrs_unpack_dexes or {}
+    if #dexes == 0 then
+      return warn("No recovered DEX files to open")
+    end
+    local function do_open(chosen)
+      if not chosen then return end
+      local p = chosen.dumped_path
+      if type(p) == "string" and p ~= "" then
+        require("dexrs.open").open_path(p)
+      end
+    end
+    if #dexes == 1 then
+      do_open(dexes[1])
+    else
+      vim.ui.select(dexes, {
+        prompt = "Open recovered stage-2 DEX in dexrs:",
+        format_item = function(d)
+          return string.format(
+            "[%02d] %s (%s classes, %s bytes)",
+            tonumber(d.index) or 0,
+            vim.fs.basename(tostring(d.dumped_path or d.path or "")),
+            tostring(d.class_count or 0),
+            tostring(d.size or 0)
+          )
+        end,
+      }, do_open)
+    end
+  end
+
+  vim.keymap.set("n", "o", open_recovered_dex, { buffer = buf, silent = true, nowait = true, desc = "Open recovered DEX in dexrs" })
+  vim.keymap.set("n", "<CR>", open_recovered_dex, { buffer = buf, silent = true, nowait = true, desc = "Open recovered DEX in dexrs" })
+  return buf
+end
+
+--- Run `dexrs unpack <active_project> -o <out_dir> --json [flags]` asynchronously.
+--- Supports `--runidbg`, `--runidbg-path=<path>`, `--script=<file.js>`, `--preset=<name>`,
+--- `--run-on-create`, `--app-class=<cls>`, `--device=<preset>`, `--pkg=<name>`, `--mock=<spec>`,
+--- `--vfs=<spec>`, `--fuel=<N>`, `--config=<toml>`, `--no-jdk-helper`, etc.
+---@param ctx table?
+---@param args? string[]
+function M.run_unpack(ctx, args)
+  args = args or {}
+  local out_dir = nil
+  local extra_flags = {}
+  local i = 1
+  while i <= #args do
+    local tok = args[i]
+    if tok == "-o" or tok == "--output" then
+      i = i + 1
+      out_dir = args[i]
+    elseif vim.startswith(tok, "--output=") then
+      out_dir = tok:sub(#"--output=" + 1)
+    elseif tok == "--script" then
+      i = i + 1
+      local sp = args[i]
+      if not sp or vim.trim(sp) == "" then
+        return notify_error("--script requires a JS file path")
+      end
+      extra_flags[#extra_flags + 1] = "--script"
+      extra_flags[#extra_flags + 1] = util.absolute(vim.fn.expand(vim.trim(sp)))
+    elseif vim.startswith(tok, "--script=") then
+      local sp = tok:sub(#"--script=" + 1)
+      if vim.trim(sp) == "" then
+        return notify_error("--script requires a JS file path")
+      end
+      extra_flags[#extra_flags + 1] = "--script=" .. util.absolute(vim.fn.expand(vim.trim(sp)))
+    elseif not out_dir and not vim.startswith(tok, "-") then
+      out_dir = tok
+    else
+      extra_flags[#extra_flags + 1] = tok
+    end
+    i = i + 1
+  end
+
+  resolve_active_input_path(ctx, function(input_path, err)
+    if not input_path then return notify_error(err or "No active project") end
+
+    local function execute_unpack(chosen_dir)
+      if not chosen_dir or vim.trim(chosen_dir) == "" then return end
+      local abs_out = util.absolute(vim.fn.expand(vim.trim(chosen_dir)))
+      local bin = config.options.dexrs or "dexrs"
+      local argv = { bin, "unpack", input_path, "-o", abs_out, "--json" }
+      for _, fl in ipairs(extra_flags) do
+        argv[#argv + 1] = fl
+      end
+      util.notify("Unpacking " .. vim.fs.basename(input_path) .. " -> " .. abs_out .. "...")
+      vim.system(argv, { text = true, env = config.options.env }, vim.schedule_wrap(function(obj)
+        local stdout = obj.stdout or ""
+        local stderr = obj.stderr or ""
+        local ok_dec, decoded = pcall(vim.json.decode, stdout)
+        if ok_dec and type(decoded) == "table" then
+          M.show_unpack_result(decoded)
+          if stderr ~= "" then
+            util.notify("dexrs unpack stderr: " .. vim.trim(stderr):sub(1, 200), vim.log.levels.WARN)
+          end
+        else
+          local lines = {
+            "# dexrs unpack (" .. vim.fs.basename(input_path) .. ")",
+            "",
+            "Exit code: " .. tostring(obj.code),
+            "Command:   " .. table.concat(argv, " "),
+          }
+          if stdout ~= "" then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = "## stdout"
+            vim.list_extend(lines, vim.split(stdout:gsub("\n$", ""), "\n", { plain = true }))
+          end
+          if stderr ~= "" then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = "## stderr"
+            vim.list_extend(lines, vim.split(stderr:gsub("\n$", ""), "\n", { plain = true }))
+          end
+          open_text_scratch("dexrs://unpack/" .. vim.fs.basename(input_path), lines, "markdown")
+        end
+      end))
+    end
+
+    if out_dir and vim.trim(out_dir) ~= "" then
+      return execute_unpack(out_dir)
+    end
+    local stem = vim.fs.basename(input_path):gsub("%.[^%.]+$", ""):gsub("[^%w_%.%-]", "_")
+    vim.ui.input({
+      prompt = "Unpack output directory: ",
+      default = "/tmp/dexrs-unpack/" .. stem,
+      completion = "dir",
+    }, execute_unpack)
+  end)
+end
+
+--- Display `dexrs vm classes [--filter <pat>]` (ClassRegistry introspection) in a scratch split.
+---@param filter? string
+function M.show_vm_classes(filter)
+  local bin = config.options.dexrs or "dexrs"
+  local argv = { bin, "vm", "classes" }
+  local trimmed = filter and vim.trim(filter) or ""
+  if trimmed ~= "" then
+    argv[#argv + 1] = "--filter"
+    argv[#argv + 1] = trimmed
+  end
+  vim.system(argv, { text = true, env = config.options.env }, vim.schedule_wrap(function(obj)
+    if obj.code ~= 0 then
+      return notify_error("dexrs vm classes failed: " .. vim.trim(obj.stderr or obj.stdout or ""))
+    end
+    local lines = vim.split((obj.stdout or ""):gsub("\n$", ""), "\n", { plain = true })
+    local suffix = trimmed ~= "" and ("/" .. trimmed:gsub("[^%w_%.%-]", "_")) or ""
+    open_text_scratch("dexrs://vm/classes" .. suffix, lines, "text")
+  end))
 end
 
 return M

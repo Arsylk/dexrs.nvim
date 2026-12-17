@@ -1,4 +1,4 @@
-*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.8.0+)
+*dexrs.txt*    Pure-Lua Neovim frontend for dexrs lsp (v0.9.0+)
 
 ==============================================================================
 CONTENTS                                                      *dexrs-contents*
@@ -11,12 +11,14 @@ CONTENTS                                                      *dexrs-contents*
 1. OVERVIEW                                                            *dexrs*
 
 dexrs.nvim is a zero-build Lua frontend for `dexrs lsp` (Neovim 0.11+,
-`dexrs` v0.8.0+). It opens `.apk` and `.dex` files and unpacked APK
+`dexrs` v0.9.0+). It opens `.apk` and `.dex` files and unpacked APK
 directories on demand with no batch export, exposing native LSP 3.17
 navigation, reverse-engineering pickers (packages, presets, strings,
 constants, calls, call paths, resources.arsc, AndroidManifest.xml, Smali,
 SSA IR, scratch view overrides, persisted comments, mapping import/export),
-and interactive sandbox method evaluation via `dexrs/eval`.
+interactive sandbox evaluation via `dexrs/eval` (presets, wildcard mocks,
+VFS seeding, unified `tmpfs` VFS + `runidbg`), unified single-file JS
+sessions (`:Dexrs script`), and `ClassRegistry` inspection (`:Dexrs vm-classes`).
 
 ==============================================================================
 2. COMMANDS                                                   *dexrs-commands*
@@ -57,19 +59,43 @@ and interactive sandbox method evaluation via `dexrs/eval`.
 :Dexrs ir                          Show lifted SSA IR for method at cursor.
 :Dexrs eval [flags] [method] [json]
                                    Evaluate method at cursor (default key
-                                   `<leader>de`) or explicit DEX descriptor in
+                                   `<prefix>e`) or explicit DEX descriptor in
                                    `dexrs-vm` via LSP `dexrs/eval`. Prompts for
                                    arguments (JSON array or comma-separated
                                    scalars) when the method has parameters.
                                    Flags: `--trace`, `--program-only`,
-                                   `--runidbg`, `--device=pixel8pro|pixel5|
-                                   s24ultra|xiaomi14`, `--fuel=<N>`,
-                                   `--no-jdk-helper`.
+                                   `--runidbg` (unified `tmpfs` VFS),
+                                   `--device=pixel8pro|pixel5|s24ultra|xiaomi14`,
+                                   `--preset=clean-device|root-clean|
+                                   telemetry-noop|net-offline|all-permissions|
+                                   dexguard` (repeatable), `--pkg=<name>`,
+                                   `--mock=<member=val|pkg.**=noop>` (repeatable),
+                                   `--vfs=<path=@file|missing|text>` (repeatable),
+                                   `--fuel=<N>`, `--no-jdk-helper`.
                                    In the `dexrs://eval/...` scratch buffer:
                                      `d`  decode & dump captured_artifacts
                                           (offers `:Dexrs open` for
                                           `dynamic_dex` payloads)
                                      `q`  close the eval window
+:Dexrs unpack [out_dir] [flags]    Unpack active APK stage-2 DEX/JAR/VFS payloads
+                                   via `dexrs unpack` (default key `<prefix>u`).
+                                   Supports `--runidbg` (unified `tmpfs` VFS),
+                                   `--script=<file.js>` (runs JS hooks + auto-unpack
+                                   or explicit `dex.unpack()`), `--preset=<name>`,
+                                   `--run-on-create`, `--app-class=<cls>`, `--pkg=`,
+                                   `--mock=`, `--vfs=`, `--fuel=`, `--config=`.
+                                   In the `dexrs://unpack/...` scratch buffer:
+                                     `o`/`<CR>`  open a recovered stage-2 DEX live
+                                     `d`         dump captured artifacts
+                                     `q`         close the unpack window
+:Dexrs script [file.js] [flags]    Run a unified single-file JS session script
+                                   (`dexrs eval <apk> --script <file.js> --json`)
+                                   controlling shared `tmpfs` VFS, Java/DEX, and
+                                   ARM64 native (`runidbg`) in one file (default
+                                   key `<prefix>J`). Renders `script_stdout` and
+                                   dumpable `captured_artifacts` (`d`).
+:Dexrs vm-classes [filter]         Show built-in `ClassRegistry` classes/methods
+                                   from `dexrs vm classes [--filter <pat>]`.
 :Dexrs view [mode]                 Scratch split (`java`|`kotlin`|`raw`|
                                    `rename-short`|`compose-plain`).
 :Dexrs comment [text]              Set or clear persisted analyst comment.
@@ -91,7 +117,7 @@ Call `require("dexrs").setup({ ... })`. Defaults live in `lua/dexrs/config.lua`:
                        dexrs_reload, inlay_hints, code_lens, diagnostics }`.
   - `prefix`        Buffer-local keymap prefix (default `"<leader>d"`).
   - `keys`          Per-command suffix map under `prefix` (`projects = "w"`,
-                    `eval = "e"`, …).
+                    `eval = "e"`, `unpack = "u"`, `script = "J"`, …).
   - `picker`        `"snacks"`, `"select"`, or `nil` (auto).
   - `open_binary`   `"ask"` | `"lsp"` | `"off"` for `*.apk` / `*.dex`.
   - `open_dir`      `"open"` | `"ask"` | `"notify"` | `"off"`.

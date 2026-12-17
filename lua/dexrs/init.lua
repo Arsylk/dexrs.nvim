@@ -198,6 +198,15 @@ local specs = {
   { "eval", "Evaluate method in sandbox (LSP dexrs/eval)", function(c, a)
     require("dexrs.eval").run(c, a)
   end },
+  { "unpack", "Unpack APK stage-2 DEX/artifacts (--runidbg / --script / --preset)", function(c, a)
+    require("dexrs.eval").run_unpack(c, a)
+  end },
+  { "script", "Run unified JS session script (VFS + DEX + runidbg)", function(c, a)
+    require("dexrs.eval").run_script(c, a)
+  end },
+  { "vm-classes", "Inspect dexrs-vm ClassRegistry classes [--filter]", function(_, a)
+    require("dexrs.eval").show_vm_classes(table.concat(a, " "))
+  end },
   { "view", "Preview class with target/tidy overrides (scratch split)", function(c, a)
     require("dexrs.smali").reconfigure(c, a[1])
   end },
@@ -337,7 +346,9 @@ function M.run(name, args)
   local spec = commands[name]
   if not spec then return warn("Unknown Dexrs subcommand: " .. tostring(name)) end
   args = args or {}
-  if name == "open" or name == "open-form" or name == "xapk" then return spec[3](nil, args) end
+  if name == "open" or name == "open-form" or name == "xapk" or name == "vm-classes" then
+    return spec[3](nil, args)
+  end
   local ctx = context.context()
   if not ctx.lsp and not lsp.get_client(ctx.root, ctx.buf) then
     return warn("No active dexrs LSP client; run :Dexrs open <apk|dex|dir>")
@@ -394,8 +405,74 @@ function M.complete(lead, line, pos)
       "--device=pixel5",
       "--device=s24ultra",
       "--device=xiaomi14",
+      "--preset=dexguard",
+      "--preset=clean-device",
+      "--preset=root-clean",
+      "--preset=telemetry-noop",
+      "--preset=net-offline",
+      "--preset=all-permissions",
+      "--pkg=",
+      "--mock=",
+      "--vfs=",
       "--fuel=",
       "--no-jdk-helper",
+    }
+  elseif name == "script" then
+    if rest:match("^%S+%s+%S+%s+") then
+      values = {
+        "--preset=dexguard",
+        "--preset=clean-device",
+        "--preset=root-clean",
+        "--preset=telemetry-noop",
+        "--preset=net-offline",
+        "--preset=all-permissions",
+        "--device=pixel8pro",
+        "--device=pixel5",
+        "--device=s24ultra",
+        "--device=xiaomi14",
+        "--pkg=",
+        "--mock=",
+        "--vfs=",
+        "--fuel=",
+        "--runidbg-path=",
+        "--dump-artifacts=",
+      }
+    else
+      return vim.fn.getcompletion(lead, "file")
+    end
+  elseif name == "unpack" then
+    if vim.startswith(lead, "--script=") then
+      local prefix = "--script="
+      local sub = lead:sub(#prefix + 1)
+      return vim.tbl_map(function(p) return prefix .. p end, vim.fn.getcompletion(sub, "file"))
+    elseif vim.startswith(lead, "--config=") then
+      local prefix = "--config="
+      local sub = lead:sub(#prefix + 1)
+      return vim.tbl_map(function(p) return prefix .. p end, vim.fn.getcompletion(sub, "file"))
+    end
+    values = {
+      "--runidbg",
+      "--runidbg-path=",
+      "--script=",
+      "--preset=dexguard",
+      "--preset=clean-device",
+      "--preset=root-clean",
+      "--preset=telemetry-noop",
+      "--preset=net-offline",
+      "--preset=all-permissions",
+      "--run-on-create",
+      "--app-class=",
+      "--device=pixel8pro",
+      "--device=pixel5",
+      "--device=s24ultra",
+      "--device=xiaomi14",
+      "--pkg=",
+      "--mock=",
+      "--vfs=",
+      "--fuel=",
+      "--config=",
+      "--no-jdk-helper",
+      "-o",
     }
   end
   table.sort(values)

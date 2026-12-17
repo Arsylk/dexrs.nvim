@@ -3,7 +3,7 @@ local M = {}
 
 ---@class dexrs.Options
 M.defaults = {
-  -- The dex-rs CLI (v0.6.0+ with built-in `dexrs lsp` / `dexrs mcp` / `dexrs serve` / `dexrs eval`).
+  -- The dex-rs CLI (v0.8.1+ with built-in `dexrs lsp` / `dexrs mcp` / `dexrs serve` / `dexrs eval` / `dexrs vm`).
   dexrs = vim.uv.fs_stat("/opt/github/.bin/dexrs") and "/opt/github/.bin/dexrs" or "dexrs",
   -- Optional environment variables merged into the `dexrs lsp` subprocess environment.
   -- By default, `JAVA_HOME` and `RUNIDBG_CLI` are preserved (or auto-detected from standard
@@ -34,6 +34,8 @@ M.defaults = {
     smali = "s", -- toggle source <-> smali
     ir = "v", -- show SSA IR for method at cursor
     eval = "e", -- evaluate method in sandbox (LSP dexrs/eval)
+    unpack = "u", -- unpack APK stage-2 DEX/artifacts (--runidbg / --script)
+    script = "J", -- run unified JS session script (VFS + DEX + runidbg)
     view = "V", -- scratch toggle view (java/kotlin/raw/rename-short/compose-plain)
     classes = "c", -- class picker
     methods = "m", -- method picker
